@@ -1,5 +1,5 @@
 import React, { useRef } from "react";
-import { StyleSheet, Animated, Dimensions } from "react-native";
+import { StyleSheet, Animated, Dimensions, Platform, View } from "react-native";
 import {
   GestureHandlerRootView,
   PinchGestureHandler,
@@ -96,6 +96,11 @@ export default function ZoomContainer({ children }) {
         }),
       ]).start();
     }
+  }
+
+  // Pinch handling on web sits above the page and swallows taps, so Save and Log Out never fire.
+  if (Platform.OS === "web") {
+    return <View style={{ flex: 1 }}>{children}</View>;
   }
 
   return (

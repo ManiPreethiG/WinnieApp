@@ -75,6 +75,28 @@ const webOAuthHash = readWebOAuthHash();
 let authDecisionLocked = false;
 let googleSignInToken = null;
 
+function notify(title, message) {
+  const text = [title, message].filter(Boolean).join("\n\n");
+  if (Platform.OS === "web" && typeof window !== "undefined") {
+    window.alert(text);
+    return;
+  }
+  Alert.alert(title, message);
+}
+
+function askConfirm(title, message) {
+  const text = [title, message].filter(Boolean).join("\n\n");
+  if (Platform.OS === "web" && typeof window !== "undefined") {
+    return Promise.resolve(window.confirm(text));
+  }
+  return new Promise((resolve) => {
+    Alert.alert(title, message, [
+      { text: "Cancel", style: "cancel", onPress: () => resolve(false) },
+      { text: "OK", style: "destructive", onPress: () => resolve(true) },
+    ]);
+  });
+}
+
 // ───────────── LOCAL ASSETS MAP ─────────────
 const LOCAL_ASSETS = {
   a: require("./assets/a.png"),
@@ -325,6 +347,10 @@ const STORAGE_KEYS = {
   USER: "@winnie_user_profile",
   GENDER: "@winnie_user_gender",
   SHEET_ID: "@winnie_sheet_id",
+  REFRESH: "@winnie_refresh_token",
+  EXPIRES: "@winnie_token_expires",
+  LAST_EMAIL: "@winnie_last_email",
+  LEGACY_OWNER: "@winnie_legacy_db_owner",
   THEME: "@winnie_theme_mode",
   NOTIFICATIONS: "@winnie_notifications",
   NOTIFIED_SLOTS: "@winnie_notified_slots",
@@ -332,32 +358,44 @@ const STORAGE_KEYS = {
   GIVE_GET_MINIMIZED: "@winnie_give_get_minimized",
 };
 
+const SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const LEGACY_DB_NAME = "daybook.db";
+
 export async function getStoredAuth() {
   try {
-    const [token, userStr, gender, sheetId] = await Promise.all([
+    const [token, userStr, gender, sheetId, refreshToken, expiresAt] = await Promise.all([
       AsyncStorage.getItem(STORAGE_KEYS.TOKEN),
       AsyncStorage.getItem(STORAGE_KEYS.USER),
       AsyncStorage.getItem(STORAGE_KEYS.GENDER),
       AsyncStorage.getItem(STORAGE_KEYS.SHEET_ID),
+      AsyncStorage.getItem(STORAGE_KEYS.REFRESH),
+      AsyncStorage.getItem(STORAGE_KEYS.EXPIRES),
     ]);
     return {
       token,
       user: userStr ? JSON.parse(userStr) : null,
       gender,
       sheetId,
+      refreshToken,
+      expiresAt,
     };
   } catch {
-    return { token: null, user: null, gender: null, sheetId: null };
+    return { token: null, user: null, gender: null, sheetId: null, refreshToken: null, expiresAt: null };
   }
 }
 
-export async function saveAuthData({ token, user, gender, sheetId }) {
+export async function saveAuthData({ token, user, gender, sheetId, refreshToken, expiresAt }) {
   try {
     const pairs = [];
     if (token !== undefined) pairs.push([STORAGE_KEYS.TOKEN, token || ""]);
     if (user !== undefined) pairs.push([STORAGE_KEYS.USER, user ? JSON.stringify(user) : ""]);
     if (gender !== undefined) pairs.push([STORAGE_KEYS.GENDER, gender || ""]);
     if (sheetId !== undefined) pairs.push([STORAGE_KEYS.SHEET_ID, sheetId || ""]);
+    if (refreshToken !== undefined) pairs.push([STORAGE_KEYS.REFRESH, refreshToken || ""]);
+    if (expiresAt !== undefined) pairs.push([STORAGE_KEYS.EXPIRES, expiresAt ? String(expiresAt) : ""]);
+    if (user?.email && String(user.email).toLowerCase() !== "explorer@winnie.app") {
+      pairs.push([STORAGE_KEYS.LAST_EMAIL, String(user.email).trim().toLowerCase()]);
+    }
     if (pairs.length > 0) {
       await AsyncStorage.multiSet(pairs);
     }
@@ -373,12 +411,18 @@ export async function clearAuthData() {
       STORAGE_KEYS.USER,
       STORAGE_KEYS.GENDER,
       STORAGE_KEYS.SHEET_ID,
+      STORAGE_KEYS.REFRESH,
+      STORAGE_KEYS.EXPIRES,
     ]);
     activeToken = null;
     activeSheetId = null;
   } catch (e) {
     console.log("[Auth] Error clearing auth data:", e);
   }
+}
+
+function syncStampKey(email) {
+  return `@winnie_last_sync:${String(email || "").trim().toLowerCase()}`;
 }
 
 const SHEETS_SPREADSHEET_NAME = "WinnieApp_Data";
@@ -493,15 +537,19 @@ export async function syncTableToSheet(tableName) {
 
     const values = [columns, ...rows];
 
-    await fetch(
+    const clearRes = await fetch(
       `https://sheets.googleapis.com/v4/spreadsheets/${activeSheetId}/values/${encodeURIComponent(tableName)}:clear`,
       {
         method: "POST",
         headers: { Authorization: `Bearer ${activeToken}` },
       }
-    ).catch(() => {});
+    );
+    if (!clearRes.ok && clearRes.status !== 404) {
+      const detail = await clearRes.text().catch(() => "");
+      throw new Error(sheetErrorMessage(clearRes.status, detail));
+    }
 
-    await fetch(
+    const putRes = await fetch(
       `https://sheets.googleapis.com/v4/spreadsheets/${activeSheetId}/values/${encodeURIComponent(tableName)}!A1?valueInputOption=USER_ENTERED`,
       {
         method: "PUT",
@@ -516,43 +564,80 @@ export async function syncTableToSheet(tableName) {
         }),
       }
     );
+    if (!putRes.ok) {
+      const detail = await putRes.text().catch(() => "");
+      throw new Error(sheetErrorMessage(putRes.status, detail));
+    }
   } catch (err) {
     console.log(`[SheetsSync] Sync error for ${tableName}:`, err?.message || err);
+    throw err;
   }
 }
 
-const syncDebounceTimers = {};
-export function triggerTableSync(tableName, delay = 800) {
-  if (syncDebounceTimers[tableName]) {
-    clearTimeout(syncDebounceTimers[tableName]);
-  }
-  syncDebounceTimers[tableName] = setTimeout(() => {
-    syncTableToSheet(tableName).catch(() => {});
-  }, delay);
+function sheetErrorMessage(status, detail) {
+  if (status === 401) return "Google sign-in expired. Log out and sign in again to sync.";
+  if (status === 403) return "Sheets permission is missing. Log out, sign in again, and allow Google Sheets.";
+  return `Google Sheets returned ${status}. ${String(detail || "").slice(0, 140)}`;
+}
+
+// Saves stay on this phone. Sheets are updated once a day, or when Sync now is tapped.
+export function triggerTableSync() {}
+
+async function ensureSheetTabs(token, sheetId) {
+  const metaRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets.properties.title`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (!metaRes.ok) return;
+  const meta = await metaRes.json();
+  const existing = new Set((meta.sheets || []).map((sheet) => sheet.properties?.title));
+  const missing = Object.keys(TABLE_COLUMNS).filter((title) => !existing.has(title));
+  if (missing.length === 0) return;
+
+  const addRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}:batchUpdate`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      requests: missing.map((title) => ({ addSheet: { properties: { title } } })),
+    }),
+  });
+  if (!addRes.ok) return;
+
+  await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values:batchUpdate`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      valueInputOption: "USER_ENTERED",
+      data: missing.map((title) => ({
+        range: `${title}!A1`,
+        majorDimension: "ROWS",
+        values: [TABLE_COLUMNS[title]],
+      })),
+    }),
+  });
 }
 
 export async function restoreAllFromSheets(token, sheetId) {
   if (!token || !sheetId) return null;
   try {
-    const ranges = Object.keys(TABLE_COLUMNS)
-      .map((t) => `ranges=${encodeURIComponent(t)}!A1:Z`)
-      .join("&");
-    const res = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values:batchGet?${ranges}`,
-      {
-        headers: { Authorization: `Bearer ${token}` },
-      }
-    );
-    if (!res.ok) return null;
-    const data = await res.json();
-    if (!data.valueRanges) return null;
-
     const db = await getDb();
     let restoredGender = null;
+    let restoredRows = 0;
 
-    for (const vr of data.valueRanges) {
-      const title = (vr.range || "").split("!")[0].replace(/'/g, "");
-      const values = vr.values || [];
+    for (const title of Object.keys(TABLE_COLUMNS)) {
+      const res = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(title)}!A1:Z`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!res.ok) continue;
+      const data = await res.json();
+      const values = data.values || [];
       if (values.length <= 1) continue;
       const header = values[0];
       const dataRows = values.slice(1);
@@ -565,29 +650,185 @@ export async function restoreAllFromSheets(token, sheetId) {
         continue;
       }
 
-      const countRes = await db.getFirstAsync(`SELECT COUNT(*) as c FROM ${title}`);
-      if (!countRes || countRes.c === 0) {
-        const cols = header.join(", ");
-        const placeholders = header.map(() => "?").join(", ");
-        for (const row of dataRows) {
-          const rowVals = header.map((_, i) => (row[i] !== undefined ? row[i] : ""));
-          await db.runAsync(`INSERT OR REPLACE INTO ${title} (${cols}) VALUES (${placeholders})`, rowVals);
+      const cols = header.filter((col) => TABLE_COLUMNS[title].includes(col));
+      if (cols.length === 0) continue;
+      await db.runAsync(`DELETE FROM ${title}`);
+      const placeholders = cols.map(() => "?").join(", ");
+      for (const row of dataRows) {
+        if (!row || row.every((cell) => cell == null || cell === "")) continue;
+        const rowVals = cols.map((col) => {
+          const cell = row[header.indexOf(col)];
+          return cell === undefined || cell === null ? "" : cell;
+        });
+        try {
+          await db.runAsync(
+            `INSERT OR REPLACE INTO ${title} (${cols.join(", ")}) VALUES (${placeholders})`,
+            rowVals
+          );
+          restoredRows += 1;
+        } catch (err) {
+          console.log("[SheetsSync] Skipped a row in", title, err?.message || err);
         }
       }
     }
 
-    return { gender: restoredGender };
+    return { gender: restoredGender, restoredRows };
   } catch (e) {
     console.log("[SheetsSync] Error restoring data:", e);
     return null;
   }
 }
 
+async function ensureFreshToken() {
+  const auth = await getStoredAuth();
+  if (!auth.token || auth.token === "demo-token") return null;
+  const expiresAt = Number(auth.expiresAt || 0);
+  if (expiresAt && expiresAt - Date.now() > 60 * 1000) {
+    activeToken = auth.token;
+    return auth.token;
+  }
+  if (!auth.refreshToken) {
+    activeToken = auth.token;
+    return auth.token;
+  }
+  const clientId = Platform.OS === "android" ? GOOGLE_CONFIG.androidClientId : GOOGLE_CONFIG.webClientId;
+  try {
+    const res = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: clientId,
+        grant_type: "refresh_token",
+        refresh_token: auth.refreshToken,
+      }).toString(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.access_token) {
+      activeToken = auth.token;
+      return auth.token;
+    }
+    const nextExpires = Date.now() + (Number(data.expires_in) || 3600) * 1000;
+    await saveAuthData({ token: data.access_token, expiresAt: nextExpires });
+    activeToken = data.access_token;
+    return data.access_token;
+  } catch (err) {
+    console.log("[Auth] Token refresh failed:", err?.message || err);
+    activeToken = auth.token;
+    return auth.token;
+  }
+}
+
+export async function syncIfNeeded({ force = false, email } = {}) {
+  const auth = await getStoredAuth();
+  const accountEmail = email || auth.user?.email || "";
+  if (!auth.token || auth.token === "demo-token") {
+    return { ok: false, skipped: true, message: "Sign in with Google to sync this phone." };
+  }
+
+  const stampKey = syncStampKey(accountEmail);
+  const last = Number((await AsyncStorage.getItem(stampKey)) || 0);
+  if (!force && last && Date.now() - last < SYNC_INTERVAL_MS) {
+    return { ok: true, skipped: true, lastSyncAt: last, message: "Saved on this phone. Next Google Sheets sync is within a day." };
+  }
+
+  const token = await ensureFreshToken();
+  if (!token) {
+    return { ok: false, message: "Google sign-in expired. Log out and sign in again to sync." };
+  }
+
+  let sheetId = auth.sheetId || null;
+  if (!sheetId) {
+    sheetId = await createOrFindSpreadsheet(token);
+    if (sheetId) await saveAuthData({ sheetId });
+  }
+  if (!sheetId) {
+    return { ok: false, message: "Couldn't open your Google Sheet. Log out, sign in again, and allow Sheets access." };
+  }
+
+  setSheetsContext(token, sheetId);
+  await ensureSheetTabs(token, sheetId);
+
+  const db = await getDb();
+  const hasLocal = await localHasUserData(db);
+  if (!hasLocal) {
+    const restored = await restoreAllFromSheets(token, sheetId);
+    const now = Date.now();
+    const gotRows = (restored?.restoredRows || 0) > 0;
+    if (gotRows || force) await AsyncStorage.setItem(stampKey, String(now));
+    return {
+      ok: true,
+      direction: "download",
+      gender: restored?.gender || null,
+      lastSyncAt: gotRows || force ? now : last || null,
+      message: gotRows
+        ? "Downloaded this Gmail's data from Google Sheets onto this phone."
+        : "Nothing in Google Sheets yet. New entries stay on this phone until you tap Sync now.",
+    };
+  }
+
+  const failures = [];
+  for (const tableName of Object.keys(TABLE_COLUMNS)) {
+    try {
+      await syncTableToSheet(tableName);
+    } catch (err) {
+      failures.push(err?.message || String(err));
+    }
+  }
+  if (failures.length === Object.keys(TABLE_COLUMNS).length) {
+    return { ok: false, message: failures[0] || "Sync failed." };
+  }
+  const now = Date.now();
+  await AsyncStorage.setItem(stampKey, String(now));
+  return {
+    ok: true,
+    direction: "upload",
+    lastSyncAt: now,
+    message: failures.length
+      ? "Uploaded this phone's data. Some tabs could not be updated."
+      : "Uploaded this phone's data to Google Sheets.",
+  };
+}
+
 // ───────────── DATABASE ─────────────
 let dbInstance = null;
+let activeDbName = null;
+
+function accountDbName(email) {
+  const raw = String(email || "local").trim().toLowerCase();
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const slug = raw.replace(/[^a-z0-9]+/g, "").slice(0, 20) || "user";
+  return `winnie_${slug}_${(hash >>> 0).toString(16)}.db`;
+}
+
+async function closeActiveDb() {
+  if (!dbInstance) {
+    activeDbName = null;
+    return;
+  }
+  try {
+    await dbInstance.closeAsync();
+  } catch (_) {}
+  dbInstance = null;
+  activeDbName = null;
+}
+
+async function useAccountDatabase(email) {
+  const name = accountDbName(email);
+  if (dbInstance && activeDbName === name) return dbInstance;
+  await closeActiveDb();
+  activeDbName = name;
+  dbInstance = await SQLite.openDatabaseAsync(name);
+  return dbInstance;
+}
+
 async function getDb() {
   if (!dbInstance) {
-    dbInstance = await SQLite.openDatabaseAsync("daybook.db");
+    if (!activeDbName) throw new Error("Sign in before saving.");
+    dbInstance = await SQLite.openDatabaseAsync(activeDbName);
   }
   return dbInstance;
 }
@@ -600,9 +841,12 @@ const DEFAULT_RITUALS = [
 
 async function initDatabase() {
   const db = await getDb();
+  try {
+    await db.execAsync("PRAGMA journal_mode = WAL;");
+  } catch (err) {
+    console.log("[DB] WAL mode is unavailable here:", err?.message || err);
+  }
   await db.execAsync(`
-    PRAGMA journal_mode = WAL;
-
     CREATE TABLE IF NOT EXISTS tags (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       kind TEXT NOT NULL,
@@ -709,18 +953,101 @@ async function initDatabase() {
   await db.runAsync(`ALTER TABLE buy_items ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`).catch(() => {});
   await db.runAsync(`ALTER TABLE tasks ADD COLUMN google_event_id TEXT DEFAULT NULL`).catch(() => {});
   await db.runAsync(`ALTER TABLE expenses ADD COLUMN note TEXT DEFAULT ''`).catch(() => {});
+  return db;
+}
 
+const USER_DATA_TABLES = [
+  "expenses",
+  "notes",
+  "learning_notes",
+  "buy_items",
+  "tasks",
+  "settlements",
+  "period_days",
+  "ritual_logs",
+  "daily_checkins",
+];
+
+async function localHasUserData(db) {
+  for (const table of USER_DATA_TABLES) {
+    try {
+      const row = await db.getFirstAsync(`SELECT 1 as ok FROM ${table} LIMIT 1`);
+      if (row) return true;
+    } catch (_) {}
+  }
+  return false;
+}
+
+async function copyUserTables(source, dest) {
+  for (const table of Object.keys(TABLE_COLUMNS)) {
+    if (table === "profile") continue;
+    const cols = TABLE_COLUMNS[table];
+    let rows = [];
+    try {
+      rows = await source.getAllAsync(`SELECT * FROM ${table}`);
+    } catch (_) {
+      continue;
+    }
+    if (!rows?.length) continue;
+    const placeholders = cols.map(() => "?").join(", ");
+    for (const row of rows) {
+      try {
+        await dest.runAsync(
+          `INSERT OR REPLACE INTO ${table} (${cols.join(", ")}) VALUES (${placeholders})`,
+          cols.map((col) => (row[col] === undefined || row[col] === null ? "" : row[col]))
+        );
+      } catch (err) {
+        console.log("[DB] Skipped a copied row in", table, err?.message || err);
+      }
+    }
+  }
+}
+
+async function claimLegacyData(email) {
+  const normalized = String(email || "").trim().toLowerCase();
+  if (!normalized || !dbInstance) return;
+  const [claimed, lastEmail] = await Promise.all([
+    AsyncStorage.getItem(STORAGE_KEYS.LEGACY_OWNER),
+    AsyncStorage.getItem(STORAGE_KEYS.LAST_EMAIL),
+  ]);
+  if (claimed) return;
+  const ownerEmail = String(lastEmail || "").trim().toLowerCase();
+  // Only the account already using this phone inherits the old shared database.
+  if (!ownerEmail || ownerEmail !== normalized) return;
+  if (await localHasUserData(dbInstance)) {
+    await AsyncStorage.setItem(STORAGE_KEYS.LEGACY_OWNER, normalized);
+    return;
+  }
+
+  let legacy = null;
+  try {
+    legacy = await SQLite.openDatabaseAsync(LEGACY_DB_NAME);
+    if (!(await localHasUserData(legacy))) return;
+    await copyUserTables(legacy, dbInstance);
+    await AsyncStorage.setItem(STORAGE_KEYS.LEGACY_OWNER, normalized);
+  } catch (err) {
+    console.log("[DB] Could not adopt the previous database:", err?.message || err);
+  } finally {
+    if (legacy) {
+      try {
+        await legacy.closeAsync();
+      } catch (_) {}
+    }
+  }
+}
+
+async function seedDefaults() {
+  const db = await getDb();
   const countRow = await db.getFirstAsync(`SELECT COUNT(*) as count FROM rituals`);
   if (!countRow || countRow.count === 0) {
-    for (const r of DEFAULT_RITUALS) {
+    for (const ritual of DEFAULT_RITUALS) {
       await db.runAsync(`INSERT INTO rituals (name, emoji, sort_order) VALUES (?, ?, ?)`, [
-        r.name,
-        r.emoji,
-        r.sort_order,
+        ritual.name,
+        ritual.emoji,
+        ritual.sort_order,
       ]);
     }
   }
-
   const starterTags = [
     ["expense", "Food"],
     ["expense", "Transport"],
@@ -735,8 +1062,12 @@ async function initDatabase() {
   for (const [kind, name] of starterTags) {
     await db.runAsync(`INSERT OR IGNORE INTO tags (kind, name, usage_count) VALUES (?, ?, 0)`, [kind, name]);
   }
+}
 
-  return db;
+async function prepareAccount(email) {
+  await useAccountDatabase(email || "local");
+  await initDatabase();
+  await claimLegacyData(email || "local");
 }
 
 // ───────────── RITUAL QUERIES ─────────────
@@ -1236,7 +1567,7 @@ async function showReminder(title, body) {
     }
   }
   if (Platform.OS !== "web") {
-    Alert.alert(title, body);
+    notify(title, body);
   }
 }
 
@@ -2195,35 +2526,32 @@ function RitualModal({ visible, editingRitual, onClose, onSaved, onDeleted }) {
 
   async function handleSave() {
     if (!name.trim()) return;
-    if (isEditing) {
-      await updateRitual(editingRitual.id, name.trim(), emoji.trim());
-    } else {
-      await addRitual(name.trim(), emoji.trim());
+    try {
+      if (isEditing) {
+        await updateRitual(editingRitual.id, name.trim(), emoji.trim());
+      } else {
+        await addRitual(name.trim(), emoji.trim());
+      }
+      onSaved();
+      onClose();
+    } catch (err) {
+      notify("Couldn't save", err?.message || "Try again.");
     }
-    onSaved();
-    onClose();
   }
 
-  function handleDelete() {
-    Alert.alert("Delete ritual?", `Are you sure you want to remove "${editingRitual.name}"?`, [
-      { text: "Cancel", style: "cancel" },
-      {
-        text: "Delete",
-        style: "destructive",
-        onPress: async () => {
-          await deleteRitual(editingRitual.id);
-          onDeleted();
-          onClose();
-        },
-      },
-    ]);
+  async function handleDelete() {
+    const confirmed = await askConfirm("Delete ritual?", `Remove "${editingRitual.name}"?`);
+    if (!confirmed) return;
+    await deleteRitual(editingRitual.id);
+    onDeleted();
+    onClose();
   }
 
   return (
     <Modal visible={visible} animationType="fade" transparent onRequestClose={onClose}>
       <KeyboardAvoidingView
         style={s.popupOverlay}
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
       >
         <Pressable style={s.popupBackdropDismiss} onPress={onClose} />
         <View style={[s.popupCard, cardShadow]}>
@@ -2520,7 +2848,12 @@ function ProgressScreen() {
 
   async function saveLearningNote() {
     if (!learningNote.trim()) return;
-    await saveLearningEntry(editingLearningId, progressDate, learningNote.trim());
+    try {
+      await saveLearningEntry(editingLearningId, progressDate, learningNote.trim());
+    } catch (err) {
+      notify("Couldn't save", err?.message || "Try again.");
+      return;
+    }
     setLearningNote("");
     setEditingLearningId(null);
     await loadData();
@@ -2537,7 +2870,7 @@ function ProgressScreen() {
       <ScreenHeader title="Progress" iconKey="progress" />
       <KeyboardAvoidingView
         style={{ flex: 1 }}
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
         keyboardVerticalOffset={Platform.OS === "ios" ? 10 : 0}
       >
         <ScrollView contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: BOTTOM_INSET + 40 + TAB_BAR_HEIGHT }}>
@@ -3022,6 +3355,8 @@ function AddExpenseModal({ visible, date, editingEntry, onClose, onSaved }) {
       }
       onSaved();
       onClose();
+    } catch (err) {
+      notify("Couldn't save", err?.message || "Try again.");
     } finally {
       setSaving(false);
     }
@@ -3031,7 +3366,7 @@ function AddExpenseModal({ visible, date, editingEntry, onClose, onSaved }) {
     <Modal visible={visible} animationType="fade" transparent onRequestClose={onClose}>
       <KeyboardAvoidingView
         style={s.popupOverlay}
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
       >
         <Pressable style={s.popupBackdropDismiss} onPress={onClose} />
         <View style={[s.popupCard, cardShadow]}>
@@ -3283,18 +3618,11 @@ function EntryCard({ entry, onDeleted, onEdit, interactive = true, showDate = fa
     });
   }
 
-  function handleDelete() {
-    Alert.alert("Delete this entry?", `${entry.title} — ₹${entry.amount.toFixed(0)}`, [
-      { text: "Cancel", style: "cancel" },
-      {
-        text: "Delete",
-        style: "destructive",
-        onPress: async () => {
-          await deleteExpense(entry.id);
-          onDeleted();
-        },
-      },
-    ]);
+  async function handleDelete() {
+    const confirmed = await askConfirm("Delete this entry?", `${entry.title} — ₹${Number(entry.amount || 0).toFixed(0)}`);
+    if (!confirmed) return;
+    await deleteExpense(entry.id);
+    onDeleted();
   }
 
   const cardContent = (
@@ -4191,17 +4519,21 @@ function BuyItemModal({ visible, item, onClose, onSaved }) {
     if (!title.trim()) return;
     const min = parseFloat(priceMin) || 0;
     const max = parseFloat(priceMax) || 0;
-    if (isEditing) await updateBuyItem(item.id, title.trim(), min, max);
-    else await addBuyItem(title.trim(), min, max);
-    onSaved();
-    onClose();
+    try {
+      if (isEditing) await updateBuyItem(item.id, title.trim(), min, max);
+      else await addBuyItem(title.trim(), min, max);
+      onSaved();
+      onClose();
+    } catch (err) {
+      notify("Couldn't save", err?.message || "Try again.");
+    }
   }
 
   return (
     <Modal visible={visible} animationType="fade" transparent onRequestClose={onClose}>
       <KeyboardAvoidingView
         style={s.popupOverlay}
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
       >
         <Pressable style={s.popupBackdropDismiss} onPress={onClose} />
         <View style={[s.popupCard, cardShadow]}>
@@ -4672,7 +5004,7 @@ const PRESET_AVATARS = [
 ];
 
 // ───────────── PROFILE & SETTINGS MODAL ─────────────
-function ProfileModal({ visible, onClose, authData, onUpdateUser, onSignOut, themeMode, onToggleTheme }) {
+function ProfileModal({ visible, onClose, authData, onUpdateUser, onSignOut, themeMode, onToggleTheme, onSync, syncing, syncNote, lastSyncAt }) {
   const user = authData?.user || { name: "Friend", email: "" };
   const [activeTab, setActiveTab] = useState("avatar");
   const [customUrl, setCustomUrl] = useState("");
@@ -4687,7 +5019,7 @@ function ProfileModal({ visible, onClose, authData, onUpdateUser, onSignOut, the
     <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
       <Pressable style={s.modalBackdrop} onPress={onClose} />
       <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
         style={s.sheetWrap}
         keyboardVerticalOffset={Platform.OS === "ios" ? 20 : 0}
         pointerEvents="box-none"
@@ -4852,7 +5184,7 @@ function ProfileModal({ visible, onClose, authData, onUpdateUser, onSignOut, the
                   await setNotificationsEnabled(next);
                   if (next) checkTaskReminders().catch(() => {});
                   if (next && Platform.OS === "web" && typeof Notification !== "undefined" && Notification.permission === "denied") {
-                    Alert.alert("Notifications are blocked", "Allow notifications for this site in Safari settings, then turn this on again.");
+                    notify("Notifications are blocked", "Allow notifications for this site in the browser settings, then turn this on again.");
                   }
                 }}
                 style={s.profileOptionCard}
@@ -4870,20 +5202,37 @@ function ProfileModal({ visible, onClose, authData, onUpdateUser, onSignOut, the
                 </View>
               </TouchableOpacity>
 
-              {/* Option 4: Logout */}
+              {/* Option 4: Sync */}
               <TouchableOpacity
-                onPress={() => {
-                  Alert.alert("Sign Out", "Are you sure you want to log out of Winnie?", [
-                    { text: "Cancel", style: "cancel" },
-                    {
-                      text: "Log Out",
-                      style: "destructive",
-                      onPress: () => {
-                        onClose();
-                        onSignOut();
-                      },
-                    },
-                  ]);
+                onPress={onSync}
+                disabled={syncing}
+                style={s.profileOptionCard}
+                activeOpacity={0.8}
+              >
+                <View style={s.profileOptionIconWrap}>
+                  <Text style={{ fontSize: 20 }}>☁️</Text>
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={s.profileOptionTitle}>{syncing ? "Syncing…" : "Sync now"}</Text>
+                  <Text style={s.profileOptionSub}>
+                    {lastSyncAt
+                      ? `Last sync ${new Date(lastSyncAt).toLocaleString()}`
+                      : "Saved on this phone. Uploads to Google Sheets once a day."}
+                  </Text>
+                  {syncNote ? <Text style={[s.profileOptionSub, { marginTop: 2 }]}>{syncNote}</Text> : null}
+                </View>
+              </TouchableOpacity>
+
+              {/* Option 5: Logout */}
+              <TouchableOpacity
+                onPress={async () => {
+                  const confirmed = await askConfirm(
+                    "Sign Out",
+                    "Log out on this phone? This account's entries stay saved here, and the next account gets its own."
+                  );
+                  if (!confirmed) return;
+                  onClose();
+                  onSignOut();
                 }}
                 style={[s.profileOptionCard, { borderColor: "rgba(239, 68, 68, 0.3)", marginTop: 6 }]}
                 activeOpacity={0.8}
@@ -4893,7 +5242,7 @@ function ProfileModal({ visible, onClose, authData, onUpdateUser, onSignOut, the
                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={[s.profileOptionTitle, { color: colors.negative }]}>Log Out</Text>
-                  <Text style={s.profileOptionSub}>Sign out and clear session cache</Text>
+                  <Text style={s.profileOptionSub}>Sign out on this phone. This account's entries stay here.</Text>
                 </View>
               </TouchableOpacity>
             </View>
@@ -4981,6 +5330,8 @@ function TaskEditorModal({ visible, task, onClose, onSaved }) {
       }
       onSaved();
       onClose();
+    } catch (err) {
+      notify("Couldn't save", err?.message || "Try again.");
     } finally {
       setSaving(false);
     }
@@ -5031,7 +5382,7 @@ function TaskEditorModal({ visible, task, onClose, onSaved }) {
       <Pressable style={s.modalBackdrop} onPress={onClose} />
       <KeyboardAvoidingView
         behavior={Platform.OS === "ios" ? "padding" : undefined}
-        style={{ flex: 1, justifyContent: "flex-end" }}
+        style={{ flex: 1, justifyContent: "flex-end", zIndex: 2 }}
         pointerEvents="box-none"
       >
         <ScrollView
@@ -5324,17 +5675,10 @@ function TasksScreen() {
   }
 
   async function handleDelete(task) {
-    Alert.alert("Delete Task?", `Remove "${task.title}"?`, [
-      { text: "Cancel", style: "cancel" },
-      {
-        text: "Delete",
-        style: "destructive",
-        onPress: async () => {
-          await deleteTask(task.id, task.google_event_id);
-          loadData();
-        },
-      },
-    ]);
+    const confirmed = await askConfirm("Delete Task?", `Remove "${task.title}"?`);
+    if (!confirmed) return;
+    await deleteTask(task.id, task.google_event_id);
+    loadData();
   }
 
   const today = todayISO();
@@ -5558,9 +5902,13 @@ function NoteEditor({ visible, note, onClose, onSaved }) {
   }, [visible, note]);
   async function save() {
     if (!title.trim() && !body.trim()) return;
-    await saveNote({ id: note?.id, title: title.trim() || "Untitled note", body: body.trim() });
-    onSaved();
-    onClose();
+    try {
+      await saveNote({ id: note?.id, title: title.trim() || "Untitled note", body: body.trim() });
+      onSaved();
+      onClose();
+    } catch (err) {
+      notify("Couldn't save", err?.message || "Try again.");
+    }
   }
   return (
     <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
@@ -5638,18 +5986,11 @@ function NotesScreen() {
                 setSelected(item);
                 setEditorOpen(true);
               }}
-              onLongPress={() => {
-                Alert.alert("Delete note?", item.title, [
-                  { text: "Cancel", style: "cancel" },
-                  {
-                    text: "Delete",
-                    style: "destructive",
-                    onPress: async () => {
-                      await deleteNote(item.id);
-                      load();
-                    },
-                  },
-                ]);
+              onLongPress={async () => {
+                const confirmed = await askConfirm("Delete note?", item.title);
+                if (!confirmed) return;
+                await deleteNote(item.id);
+                load();
               }}
               style={s.noteBannerCard}
             >
@@ -5868,6 +6209,11 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState(null);
   const [themeMode, setThemeMode] = useState("dark");
+  const [syncing, setSyncing] = useState(false);
+  const [syncNote, setSyncNote] = useState("");
+  const [lastSyncAt, setLastSyncAt] = useState(null);
+  const [dataEpoch, setDataEpoch] = useState(0);
+  const [dbError, setDbError] = useState(null);
 
   const isExpoGo =
     Constants.appOwnership === AppOwnership?.Expo ||
@@ -5887,7 +6233,11 @@ export default function App() {
       "https://www.googleapis.com/auth/drive.file",
       "https://www.googleapis.com/auth/calendar.events",
     ],
-    selectAccount: true,
+    selectAccount: false,
+    extraParams: {
+      access_type: "offline",
+      prompt: "select_account consent",
+    },
   });
 
   useEffect(() => {
@@ -5904,9 +6254,11 @@ export default function App() {
     if (response?.type === "success") {
       const { authentication, params } = response;
       const token = authentication?.accessToken || params?.access_token;
+      const refreshToken = authentication?.refreshToken || params?.refresh_token || null;
+      const expiresIn = authentication?.expiresIn || Number(params?.expires_in) || 3600;
       if (token) {
         authDecisionLocked = true;
-        handleGoogleToken(token);
+        handleGoogleToken(token, refreshToken, expiresIn);
       }
     } else if (response?.type === "error") {
       setAuthLoading(false);
@@ -5914,14 +6266,19 @@ export default function App() {
     }
   }, [response, request?.redirectUri]);
 
-  async function handleGoogleToken(token) {
+  async function handleGoogleToken(token, refreshToken, expiresIn) {
     if (!token || googleSignInToken === token) return;
     googleSignInToken = token;
     authDecisionLocked = true;
     setAuthLoading(true);
     setAuthError(null);
     try {
-      await saveAuthData({ token });
+      const expiresAt = Date.now() + (Number(expiresIn) || 3600) * 1000;
+      await saveAuthData({
+        token,
+        expiresAt,
+        ...(refreshToken ? { refreshToken } : {}),
+      });
       activeToken = token;
 
       let userInfo = { name: "User", email: "" };
@@ -5934,33 +6291,41 @@ export default function App() {
         console.log("[Auth] Could not load Google profile:", err);
       }
 
-      let sheetId = null;
-      let resolvedGender = null;
-      try {
-        sheetId = await createOrFindSpreadsheet(token);
-        if (sheetId) setSheetsContext(token, sheetId);
-        const restoreRes = sheetId ? await restoreAllFromSheets(token, sheetId) : null;
-        const stored = await getStoredAuth();
-        resolvedGender = restoreRes?.gender || stored.gender || null;
-      } catch (err) {
-        console.log("[Auth] Sheets sync failed, continuing with this device:", err);
-        const stored = await getStoredAuth();
-        resolvedGender = stored.gender || null;
+      const existingLast = await AsyncStorage.getItem(STORAGE_KEYS.LAST_EMAIL);
+      if (!existingLast && userInfo.email) {
+        await AsyncStorage.setItem(STORAGE_KEYS.LAST_EMAIL, String(userInfo.email).trim().toLowerCase());
       }
+      await prepareAccount(userInfo.email || "local");
+      let syncResult = null;
+      try {
+        syncResult = await syncIfNeeded({ email: userInfo.email });
+      } catch (err) {
+        console.log("[Auth] Sheets sync failed, continuing with this phone:", err);
+        syncResult = { ok: false, message: err?.message || "Sync failed. Entries stay on this phone." };
+      }
+      await seedDefaults();
 
+      const stored = await getStoredAuth();
+      const resolvedGender = syncResult?.gender || stored.gender || null;
       const newAuth = {
-        token,
+        token: stored.token || token,
         user: userInfo,
         gender: resolvedGender,
-        sheetId,
+        sheetId: stored.sheetId || null,
+        refreshToken: refreshToken || stored.refreshToken || null,
+        expiresAt,
       };
 
       await saveAuthData(newAuth);
       setAuthData(newAuth);
+      setSyncNote(syncResult?.message || "");
+      setLastSyncAt(syncResult?.lastSyncAt || null);
+      if (syncResult?.direction === "download") setDataEpoch((n) => n + 1);
+      setDbError(null);
       setAuthStep(resolvedGender ? "main" : "gender");
     } catch (e) {
       console.log("[Auth] Error handling Google sign-in:", e);
-      setAuthError("Google sign-in could not be saved in this browser. Allow site data, then try again.");
+      setAuthError(e?.message || "Google sign-in could not be saved in this browser. Allow site data, then try again.");
       setAuthStep("login");
     } finally {
       setAuthLoading(false);
@@ -5970,12 +6335,6 @@ export default function App() {
 
   useEffect(() => {
     (async () => {
-      try {
-        await initDatabase();
-      } catch (err) {
-        console.warn("[AppInit] Database init error (fallback mode):", err);
-      }
-      // Load persisted theme
       try {
         const savedTheme = await AsyncStorage.getItem(STORAGE_KEYS.THEME);
         if (savedTheme === "light" || savedTheme === "dark") {
@@ -5999,8 +6358,31 @@ export default function App() {
           return;
         }
         if (stored.token || stored.user) {
-          if (stored.token && stored.sheetId) {
-            setSheetsContext(stored.token, stored.sheetId);
+          const email = stored.user?.email || "local";
+          try {
+            if (stored.user?.email) {
+              const existingLast = await AsyncStorage.getItem(STORAGE_KEYS.LAST_EMAIL);
+              if (!existingLast) {
+                await AsyncStorage.setItem(STORAGE_KEYS.LAST_EMAIL, String(stored.user.email).trim().toLowerCase());
+              }
+            }
+            await prepareAccount(email);
+            const syncResult = await syncIfNeeded({ email });
+            await seedDefaults();
+            if (syncResult?.gender && !stored.gender) stored.gender = syncResult.gender;
+            const fresh = await getStoredAuth();
+            stored.token = fresh.token || stored.token;
+            stored.sheetId = fresh.sheetId || stored.sheetId;
+            if (stored.token && stored.sheetId) setSheetsContext(stored.token, stored.sheetId);
+            if (syncResult?.lastSyncAt) setLastSyncAt(syncResult.lastSyncAt);
+            else {
+              const stamp = Number((await AsyncStorage.getItem(syncStampKey(email))) || 0);
+              if (stamp) setLastSyncAt(stamp);
+            }
+            if (syncResult?.message && !syncResult.skipped) setSyncNote(syncResult.message);
+          } catch (err) {
+            console.warn("[AppInit] Database init error:", err);
+            setDbError(err?.message || "This browser couldn't open local storage.");
           }
           setAuthData(stored);
           if (stored.gender) {
@@ -6023,16 +6405,38 @@ export default function App() {
 
   useEffect(() => {
     if (!ready || authStep !== "main") return;
+    const email = authData?.user?.email;
+    const runDailySync = () => {
+      if (!email || authData?.token === "demo-token") return;
+      syncIfNeeded({ email })
+        .then(async (result) => {
+          if (!result || result.skipped) return;
+          if (result.lastSyncAt) setLastSyncAt(result.lastSyncAt);
+          if (result.message) setSyncNote(result.message);
+          if (result.direction === "download") {
+            await seedDefaults();
+            setDataEpoch((n) => n + 1);
+          }
+        })
+        .catch(() => {});
+    };
     checkTaskReminders();
+    runDailySync();
     const timer = setInterval(checkTaskReminders, 30000);
     const onVisible = () => {
-      if (typeof document === "undefined" || document.visibilityState === "visible") checkTaskReminders();
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        checkTaskReminders();
+        runDailySync();
+      }
     };
     if (Platform.OS === "web" && typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onVisible);
     }
     const appStateSub = AppState.addEventListener("change", (next) => {
-      if (next === "active") checkTaskReminders();
+      if (next === "active") {
+        checkTaskReminders();
+        runDailySync();
+      }
     });
     return () => {
       clearInterval(timer);
@@ -6041,7 +6445,7 @@ export default function App() {
         document.removeEventListener("visibilitychange", onVisible);
       }
     };
-  }, [ready, authStep]);
+  }, [ready, authStep, authData?.user?.email, authData?.token]);
 
   async function handleUpdateUserProfile(updatedUser) {
     const updated = {
@@ -6068,25 +6472,65 @@ export default function App() {
     googleSignInToken = null;
     authDecisionLocked = false;
     await clearAuthData();
+    await closeActiveDb();
     setAuthData(null);
     setTab("home");
+    setSyncNote("");
+    setDataEpoch((n) => n + 1);
     setAuthStep("login");
   }
 
-  function handleDemoLogin() {
+  async function handleManualSync() {
+    const email = authData?.user?.email;
+    if (!email || authData?.token === "demo-token") {
+      setSyncNote("Sign in with Google to sync this phone.");
+      return;
+    }
+    setSyncing(true);
+    try {
+      const result = await syncIfNeeded({ force: true, email });
+      await seedDefaults();
+      setSyncNote(result?.message || "Sync finished.");
+      if (result?.lastSyncAt) setLastSyncAt(result.lastSyncAt);
+      if (result?.direction === "download") setDataEpoch((n) => n + 1);
+      const fresh = await getStoredAuth();
+      if (fresh.sheetId || fresh.token) {
+        setAuthData((prev) => ({
+          ...(prev || {}),
+          token: fresh.token || prev?.token,
+          sheetId: fresh.sheetId || prev?.sheetId,
+          gender: result?.gender || prev?.gender,
+        }));
+      }
+    } catch (err) {
+      setSyncNote(err?.message || "Sync failed. Entries stay on this phone.");
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function handleDemoLogin() {
     const demoUser = {
       name: "Adventurer",
       email: "explorer@winnie.app",
       id: "demo-user",
     };
+    try {
+      await prepareAccount(demoUser.email);
+      await seedDefaults();
+    } catch (err) {
+      setAuthError(err?.message || "Couldn't open storage for the demo.");
+      return;
+    }
     const newAuth = {
       token: "demo-token",
       user: demoUser,
       gender: null,
-      sheetId: "demo-sheet",
+      sheetId: null,
     };
-    saveAuthData(newAuth);
+    await saveAuthData(newAuth);
     setAuthData(newAuth);
+    setSyncNote("");
     setAuthStep("gender");
   }
 
@@ -6164,14 +6608,21 @@ export default function App() {
         <ZoomContainer key={themeMode}>
           <View style={s.screen}>
             <StatusBar barStyle={statusBarStyle} backgroundColor={colors.bg} />
-            {tab === "home" && <HomeScreen />}
-            {tab === "tasks" && <TasksScreen />}
-            {tab === "expenses" && <ExpensesScreen focusKey={tab} />}
-            {tab === "reports" && <ExpenseReportsScreen />}
-            {tab === "progress" && <ProgressScreen />}
-            {tab === "notes" && <NotesScreen />}
-            {tab === "buy" && <BuyScreen />}
-            {tab === "health" && userGender === "female" && <HealthScreen />}
+            {dbError ? (
+              <Text style={{ color: colors.negative, paddingHorizontal: 20, paddingTop: 8 }}>
+                {dbError}
+              </Text>
+            ) : null}
+            <View style={{ flex: 1 }} key={dataEpoch}>
+              {tab === "home" && <HomeScreen />}
+              {tab === "tasks" && <TasksScreen />}
+              {tab === "expenses" && <ExpensesScreen focusKey={tab} />}
+              {tab === "reports" && <ExpenseReportsScreen />}
+              {tab === "progress" && <ProgressScreen />}
+              {tab === "notes" && <NotesScreen />}
+              {tab === "buy" && <BuyScreen />}
+              {tab === "health" && userGender === "female" && <HealthScreen />}
+            </View>
 
             {/* ── BOTTOM TAB BAR (WhatsApp-style) ── */}
             <View style={s.bottomTabBar}>
@@ -6221,6 +6672,10 @@ export default function App() {
               authData={authData}
               onUpdateUser={handleUpdateUserProfile}
               onSignOut={handleSignOut}
+              onSync={handleManualSync}
+              syncing={syncing}
+              syncNote={syncNote}
+              lastSyncAt={lastSyncAt}
               themeMode={themeMode}
               onToggleTheme={async (nextMode) => {
                 applyTheme(nextMode);
@@ -6569,7 +7024,7 @@ function createAppStyles(colors) {
   learningEntryText: { color: colors.text, fontSize: 13, flex: 1, lineHeight: 18 },
   learningEntryHint: { color: colors.textFaint, fontSize: 10, marginTop: 4 },
 
-  modalBackdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(0,0,0,0.6)" },
+  modalBackdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(0,0,0,0.6)", zIndex: 0 },
   popupOverlay: {
     flex: 1,
     backgroundColor: "rgba(0,0,0,0.6)",
@@ -6579,10 +7034,12 @@ function createAppStyles(colors) {
   },
   popupBackdropDismiss: {
     ...StyleSheet.absoluteFillObject,
+    zIndex: 0,
   },
   popupCard: {
     width: "100%",
     maxWidth: 400,
+    zIndex: 2,
     backgroundColor: colors.surfaceRaised,
     borderRadius: 22,
     borderWidth: 1,
@@ -6645,7 +7102,7 @@ function createAppStyles(colors) {
     color: colors.textMuted,
     fontWeight: "700",
   },
-  sheetWrap: { justifyContent: "flex-end", flex: 1 },
+  sheetWrap: { justifyContent: "flex-end", flex: 1, zIndex: 2 },
   sheet: {
     backgroundColor: colors.surfaceRaised,
     borderTopLeftRadius: 24,
