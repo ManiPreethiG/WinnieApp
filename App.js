@@ -34,6 +34,8 @@ import {
   Image,
   AppState,
   Switch,
+  Dimensions,
+  useWindowDimensions,
 } from "react-native";
 import * as SQLite from "expo-sqlite";
 import Svg, { Circle } from "react-native-svg";
@@ -46,7 +48,24 @@ import Constants, { AppOwnership } from "expo-constants";
 // Modular imports
 import ZoomContainer from "./src/components/ZoomContainer";
 import EditableImage from "./src/components/EditableImage";
+import ZenitsuLoader from "./src/components/ZenitsuLoader";
 import { setThemeColors as setSharedThemeColors } from "./src/constants/theme";
+import * as ImagePicker from "expo-image-picker";
+let Notifications = null;
+if (Platform.OS !== "web") {
+  try {
+    Notifications = require("expo-notifications");
+    Notifications.setNotificationHandler({
+      handleNotification: async () => ({
+        shouldShowAlert: true,
+        shouldPlaySound: true,
+        shouldSetBadge: false,
+      }),
+    });
+  } catch (_) {
+    Notifications = null;
+  }
+}
 
 try {
   WebBrowser.maybeCompleteAuthSession();
@@ -121,6 +140,7 @@ const LOCAL_ASSETS = {
   winnie: require("./assets/winnie.jpeg"),
   logo: require("./assets/winnie.jpeg"),
   uzui: require("./assets/uzui.png"),
+  zenitsu: require("./assets/zenitsu.png"),
 };
 
 const NOTE_IMAGES = [
@@ -241,7 +261,7 @@ function isFutureDate(dateStr) {
   return dateStr > todayISO();
 }
 
-const TOP_INSET = Platform.OS === "android" ? StatusBar.currentHeight || 26 : 48;
+const TOP_INSET = Platform.OS === "web" ? 14 : Platform.OS === "android" ? StatusBar.currentHeight || 26 : 48;
 const BOTTOM_INSET = 28;
 const TAB_BAR_HEIGHT = Platform.OS === "ios" ? 108 : 96;
 
@@ -1534,18 +1554,33 @@ async function setNotificationsEnabled(enabled) {
 }
 
 async function requestNotificationPermission() {
-  if (Platform.OS !== "web" || typeof Notification === "undefined") return false;
-  try {
-    if (navigator.serviceWorker) {
-      await navigator.serviceWorker.register("/reminder-sw.js");
+  if (Platform.OS === "web") {
+    if (typeof Notification === "undefined") return false;
+    try {
+      if (navigator.serviceWorker) {
+        await navigator.serviceWorker.register("/reminder-sw.js");
+      }
+    } catch (err) {
+      console.log("[Reminders] Service worker registration failed:", err);
     }
-  } catch (err) {
-    console.log("[Reminders] Service worker registration failed:", err);
+    if (Notification.permission === "granted") return true;
+    if (Notification.permission === "denied") return false;
+    const result = await Notification.requestPermission();
+    return result === "granted";
   }
-  if (Notification.permission === "granted") return true;
-  if (Notification.permission === "denied") return false;
-  const result = await Notification.requestPermission();
-  return result === "granted";
+  try {
+    if (!Notifications) return false;
+    const { status: existingStatus } = await Notifications.getPermissionsAsync();
+    let finalStatus = existingStatus;
+    if (existingStatus !== "granted") {
+      const { status } = await Notifications.requestPermissionsAsync();
+      finalStatus = status;
+    }
+    return finalStatus === "granted";
+  } catch (err) {
+    console.log("[Reminders] Native permission request failed:", err);
+    return false;
+  }
 }
 
 async function showReminder(title, body) {
@@ -1567,6 +1602,17 @@ async function showReminder(title, body) {
     }
   }
   if (Platform.OS !== "web") {
+    try {
+      if (Notifications) {
+        await Notifications.scheduleNotificationAsync({
+          content: { title, body, sound: true },
+          trigger: null,
+        });
+        return;
+      }
+    } catch (err) {
+      console.log("[Reminders] Native notification failed:", err);
+    }
     notify(title, body);
   }
 }
@@ -1600,7 +1646,7 @@ async function rememberNotified(notified) {
 
 async function checkTaskReminders() {
   if (!(await notificationsAreEnabled())) return;
-  if (Platform.OS === "web") requestNotificationPermission().catch(() => {});
+  await requestNotificationPermission().catch(() => {});
   let tasks = [];
   try {
     tasks = await listTasks();
@@ -1631,8 +1677,26 @@ async function checkTaskReminders() {
       if (delay <= 0 && now - slot.at < REMINDER_CATCH_UP_MS) {
         pending.push(slot);
       } else if (delay > 0 && delay < 24 * 60 * 60 * 1000) {
+        // Schedule in OS native notifications so it triggers even when app is closed!
+        if (Platform.OS !== "web") {
+          try {
+            if (Notifications) {
+              Notifications.scheduleNotificationAsync({
+                identifier: slot.id,
+                content: {
+                  title: slot.title,
+                  body: slot.body,
+                  sound: true,
+                },
+                trigger: {
+                  type: Notifications.SchedulableTriggerInputTypes.DATE,
+                  date: new Date(slot.at),
+                },
+              }).catch(() => {});
+            }
+          } catch (_) {}
+        }
         const timer = setTimeout(() => {
-          if (!appIsForeground()) return;
           showReminder(slot.title, slot.body);
           notified[slot.id] = Date.now();
           rememberNotified(notified).catch(() => {});
@@ -1641,7 +1705,7 @@ async function checkTaskReminders() {
       }
     }
   }
-  if (pending.length && appIsForeground()) {
+  if (pending.length) {
     if (pending.length === 1) {
       await showReminder(pending[0].title, pending[0].body);
     } else {
@@ -1786,6 +1850,36 @@ async function getCategorySpendHistory(category, monthPrefix) {
     `SELECT e.id, e.date, e.title, e.amount, e.note
      FROM expenses e LEFT JOIN tags t ON t.id = e.category_id
      WHERE e.type = 'expense' AND COALESCE(t.name, 'Uncategorised') = ?
+     ORDER BY e.date DESC, e.id DESC`,
+    [category]
+  );
+}
+async function getMonthlyIncomeReport(year, month) {
+  const db = await getDb();
+  const prefix = `${year}-${String(month + 1).padStart(2, "0")}`;
+  return db.getAllAsync(
+    `SELECT COALESCE(t.name, 'Uncategorised') AS category, SUM(e.amount) AS total
+     FROM expenses e LEFT JOIN tags t ON t.id=e.category_id
+     WHERE e.type='income' AND e.date LIKE ?
+     GROUP BY category ORDER BY total DESC`,
+    [`${prefix}-%`]
+  );
+}
+async function getCategoryIncomeHistory(category, monthPrefix) {
+  const db = await getDb();
+  if (monthPrefix) {
+    return db.getAllAsync(
+      `SELECT e.id, e.date, e.title, e.amount, e.note
+       FROM expenses e LEFT JOIN tags t ON t.id = e.category_id
+       WHERE e.type = 'income' AND COALESCE(t.name, 'Uncategorised') = ? AND e.date LIKE ?
+       ORDER BY e.date DESC, e.id DESC`,
+      [category, `${monthPrefix}-%`]
+    );
+  }
+  return db.getAllAsync(
+    `SELECT e.id, e.date, e.title, e.amount, e.note
+     FROM expenses e LEFT JOIN tags t ON t.id = e.category_id
+     WHERE e.type = 'income' AND COALESCE(t.name, 'Uncategorised') = ?
      ORDER BY e.date DESC, e.id DESC`,
     [category]
   );
@@ -2173,14 +2267,14 @@ function WeekStreakBar({ selectedDate, setSelectedDate, weekDays, logsMap, total
   return (
     <View style={[s.weekStreakCard, cardShadow]}>
       <View style={s.weekStreakHeader}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, marginRight: 8 }}>
           <Pressable onPress={() => setSelectedDate((prev) => addDays(prev, -7))} hitSlop={12}>
             <Text style={s.arrow}>‹</Text>
           </Pressable>
           <Image source={APP_ICONS.progress} style={{ width: 22, height: 22 }} />
-          <View>
-            <Text style={s.weekStreakTitle}>Weekly Consistency 📈</Text>
-            <Text style={s.weekStreakSub}>
+          <View style={{ flex: 1 }}>
+            <Text style={s.weekStreakTitle} numberOfLines={1}>Weekly Consistency 📈</Text>
+            <Text style={s.weekStreakSub} numberOfLines={1}>
               {allDoneSelected
                 ? `All rituals completed ${label.toLowerCase()}! 🌟 🎉`
                 : `${selectedCompleted} of ${totalRituals} completed ${label.toLowerCase()} ⏱️`}
@@ -2235,8 +2329,8 @@ function WeekStreakBar({ selectedDate, setSelectedDate, weekDays, logsMap, total
               <HabitProgressRing
                 completed={completedCount}
                 total={totalRituals}
-                size={40}
-                strokeWidth={3.2}
+                size={35}
+                strokeWidth={3}
                 dayNum={String(dayNum)}
                 isToday={isToday}
               />
@@ -3759,17 +3853,17 @@ function ExpensesScreen({ focusKey }) {
               <View style={s.cardDivider} />
 
               <View style={s.balanceRow}>
-                <View>
-                  <Text style={s.balanceLabel}>Carried forward 📥</Text>
-                  <Text style={s.balanceValueSm}>₹{carriedForward.toFixed(0)}</Text>
+                <View style={{ flex: 1 }}>
+                  <Text style={s.balanceLabel} numberOfLines={1}>Carried forward 📥</Text>
+                  <Text style={s.balanceValueSm} numberOfLines={1}>₹{carriedForward.toFixed(0)}</Text>
                 </View>
-                <View>
-                  <Text style={s.balanceLabel}>Spent today 💸</Text>
-                  <Text style={s.balanceValueSm}>₹{totals.expense.toFixed(0)}</Text>
+                <View style={{ flex: 1, alignItems: "center" }}>
+                  <Text style={s.balanceLabel} numberOfLines={1}>Spent today 💸</Text>
+                  <Text style={s.balanceValueSm} numberOfLines={1}>₹{totals.expense.toFixed(0)}</Text>
                 </View>
-                <View style={{ alignItems: "flex-end" }}>
-                  <Text style={s.balanceLabel}>Balance today 👛</Text>
-                  <Text style={s.balanceValueLg}>₹{runningBalance.toFixed(0)}</Text>
+                <View style={{ flex: 1, alignItems: "flex-end" }}>
+                  <Text style={s.balanceLabel} numberOfLines={1}>Balance today 👛</Text>
+                  <Text style={s.balanceValueLg} numberOfLines={1}>₹{runningBalance.toFixed(0)}</Text>
                 </View>
               </View>
             </View>
@@ -3801,7 +3895,7 @@ function ExpensesScreen({ focusKey }) {
 }
 
 // ───────────── EXPENSE REPORTS ─────────────
-function DonutChart({ rows, selectedCategory = null, onSelectCategory }) {
+function DonutChart({ rows, selectedCategory = null, onSelectCategory, centerLabel = "Total Spent", centerIcon = "📊" }) {
   const total = rows.reduce((sum, row) => sum + row.total, 0);
   const radius = 52;
   const circumference = 2 * Math.PI * radius;
@@ -3899,11 +3993,11 @@ function DonutChart({ rows, selectedCategory = null, onSelectCategory }) {
             </View>
           ) : (
             <View style={{ alignItems: "center" }}>
-              <Text style={{ fontSize: 14 }}>📊</Text>
+              <Text style={{ fontSize: 14 }}>{centerIcon}</Text>
               <Text style={[s.donutTotal, { fontSize: 18, marginTop: 1 }]}>
                 ₹{animatedTotal.toLocaleString("en-IN")}
               </Text>
-              <Text style={[s.donutCaption, { color: colors.textMuted, fontSize: 10 }]}>Total Spent</Text>
+              <Text style={[s.donutCaption, { color: colors.textMuted, fontSize: 10 }]}>{centerLabel}</Text>
             </View>
           )}
         </Pressable>
@@ -4053,6 +4147,10 @@ function ExpenseReportsScreen() {
   const [loading, setLoading] = useState(true);
   const [selectedCategory, setSelectedCategory] = useState(null);
   const [categoryHistory, setCategoryHistory] = useState([]);
+  const [incomeRows, setIncomeRows] = useState([]);
+  const [selectedIncomeCategory, setSelectedIncomeCategory] = useState(null);
+  const [incomeCategoryHistory, setIncomeCategoryHistory] = useState([]);
+  const [chartTab, setChartTab] = useState("expense"); // "expense" | "income"
   const [settleItems, setSettleItems] = useState([]);
   const [settleFormOpen, setSettleFormOpen] = useState(false);
   const [settlePerson, setSettlePerson] = useState("");
@@ -4101,15 +4199,17 @@ function ExpenseReportsScreen() {
     const year = month.getFullYear();
     const monthIndex = month.getMonth();
     const monthStart = `${year}-${String(monthIndex + 1).padStart(2, "0")}-01`;
-    const [monthSummary, reportRows, carriedForward, settlements, balance] = await Promise.all([
+    const [monthSummary, reportRows, incomeReportRows, carriedForward, settlements, balance] = await Promise.all([
       getMonthlySummary(year, monthIndex),
       getMonthlyExpenseReport(year, monthIndex),
+      getMonthlyIncomeReport(year, monthIndex),
       getCarriedForwardBalance(monthStart),
       listSettlements(),
       getTotalAccountBalance(),
     ]);
     setSummary({ ...monthSummary, carriedForward });
     setRows(reportRows);
+    setIncomeRows(incomeReportRows);
     setSettleItems(settlements);
     setAccountBalance(balance || 0);
     setLoading(false);
@@ -4121,6 +4221,7 @@ function ExpenseReportsScreen() {
 
   useEffect(() => {
     setSelectedCategory(null);
+    setSelectedIncomeCategory(null);
   }, [month]);
 
   const monthPrefix = `${month.getFullYear()}-${String(month.getMonth() + 1).padStart(2, "0")}`;
@@ -4138,6 +4239,20 @@ function ExpenseReportsScreen() {
       cancelled = true;
     };
   }, [selectedCategory, monthPrefix]);
+
+  useEffect(() => {
+    if (!selectedIncomeCategory) {
+      setIncomeCategoryHistory([]);
+      return;
+    }
+    let cancelled = false;
+    getCategoryIncomeHistory(selectedIncomeCategory, monthPrefix).then((history) => {
+      if (!cancelled) setIncomeCategoryHistory(history);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedIncomeCategory, monthPrefix]);
 
   const monthName = month.toLocaleDateString("en-US", { month: "long", year: "numeric" });
   const nextMonth = () => setMonth((d) => new Date(d.getFullYear(), d.getMonth() + 1, 1));
@@ -4276,30 +4391,31 @@ function ExpenseReportsScreen() {
 
           <View style={s.reportMetricsRow}>
             <View style={s.reportMetricCol}>
-              <Text style={s.balanceLabel}>C/F last</Text>
-              <Text style={[s.reportMetricValue, { color: colors.text }]}>
+              <Text style={s.balanceLabel} numberOfLines={1}>C/F last</Text>
+              <Text style={[s.reportMetricValue, { color: colors.text }]} numberOfLines={1}>
                 ₹{(summary.carriedForward || 0).toFixed(0)}
               </Text>
             </View>
             <View style={s.reportMetricCol}>
-              <Text style={s.balanceLabel}>Income 💵</Text>
-              <Text style={[s.reportMetricValue, { color: colors.positive }]}>
+              <Text style={s.balanceLabel} numberOfLines={1}>Income 💵</Text>
+              <Text style={[s.reportMetricValue, { color: colors.positive }]} numberOfLines={1}>
                 +₹{summary.income.toFixed(0)}
               </Text>
             </View>
             <View style={s.reportMetricCol}>
-              <Text style={s.balanceLabel}>Expense 🛍️</Text>
-              <Text style={[s.reportMetricValue, { color: colors.expense }]}>
+              <Text style={s.balanceLabel} numberOfLines={1}>Expense 🛍️</Text>
+              <Text style={[s.reportMetricValue, { color: colors.expense }]} numberOfLines={1}>
                 −₹{summary.expense.toFixed(0)}
               </Text>
             </View>
             <View style={[s.reportMetricCol, { alignItems: "flex-end" }]}>
-              <Text style={s.balanceLabel}>Net 🏦</Text>
+              <Text style={s.balanceLabel} numberOfLines={1}>Net 🏦</Text>
               <Text
                 style={[
                   s.reportMetricValue,
                   { color: netSavings >= 0 ? colors.positive : colors.negative },
                 ]}
+                numberOfLines={1}
               >
                 ₹{netSavings.toFixed(0)}
               </Text>
@@ -4425,60 +4541,197 @@ function ExpenseReportsScreen() {
             <Text style={s.reportLoadingTitle}>Summoning your financial insights... ✨</Text>
             <Text style={s.reportLoadingSub}>Crunching numbers & baking your charts 🥧</Text>
           </View>
-        ) : rows.length === 0 ? (
+        ) : (rows.length === 0 && incomeRows.length === 0) ? (
           <View style={s.emptyStateContainer}>
             <Image source={APP_ICONS.empty} style={s.emptyIcon} />
-            <Text style={s.emptyText}>No expenses recorded for this month yet 📈.</Text>
+            <Text style={s.emptyText}>No expenses or income recorded for this month yet 📈.</Text>
           </View>
         ) : (
           <>
-            <Text style={s.listLabel}>Share of Spending 🍩</Text>
-            <View style={[s.reportCard, cardShadow]}>
-              <DonutChart
-                rows={rows}
-                selectedCategory={selectedCategory}
-                onSelectCategory={setSelectedCategory}
-              />
-              {selectedCategory ? (
-                <View style={{ marginTop: 16, width: "100%" }}>
-                  <Text style={[s.entryTitle, { marginBottom: 4 }]}>
-                    {selectedCategory} — {monthName}
-                  </Text>
-                  <Text style={[s.dateSub, { marginBottom: 8 }]}>
-                    Total: ₹{rows.find((r) => r.category === selectedCategory)?.total?.toFixed(0) ?? "0"}
-                  </Text>
-                  {categoryHistory.length === 0 ? (
-                    <Text style={s.dateSub}>No spending recorded for this category this month.</Text>
-                  ) : (
-                    categoryHistory.map((entry) => (
-                      <View
-                        key={entry.id}
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "flex-start",
-                          justifyContent: "space-between",
-                          paddingVertical: 10,
-                          borderTopWidth: 1,
-                          borderTopColor: colors.border,
-                          gap: 10,
-                        }}
-                      >
-                        <Text style={[s.dateSub, { width: 78, marginTop: 2 }]}>{shortDate(entry.date)}</Text>
-                        <View style={{ flex: 1 }}>
-                          <Text style={s.entryTitle}>{entry.note || entry.title}</Text>
-                          {!!entry.note && <Text style={s.dateSub}>{entry.title}</Text>}
-                        </View>
-                        <Text style={[s.barAmount, { width: "auto", marginTop: 2 }]}>₹{Number(entry.amount).toFixed(0)}</Text>
-                      </View>
-                    ))
-                  )}
-                </View>
-              ) : (
-                <Text style={[s.dateSub, { marginTop: 12, textAlign: "center" }]}>
-                  Tap a category to see each expense and the note you wrote.
+            {/* Chrome-style Tab Switcher */}
+            <View style={{ flexDirection: "row", alignItems: "flex-end", paddingHorizontal: 6, gap: 4, zIndex: 10, marginBottom: -1, marginTop: 22 }}>
+              {/* Tab 1: Share of Spending */}
+              <Pressable
+                onPress={() => { setChartTab("expense"); setSelectedCategory(null); }}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 7,
+                  paddingHorizontal: 16,
+                  paddingVertical: 9,
+                  backgroundColor: chartTab === "expense" ? colors.surface : colors.surfaceRaised,
+                  borderTopLeftRadius: 10,
+                  borderTopRightRadius: 10,
+                  borderWidth: 1,
+                  borderColor: chartTab === "expense" ? colors.border : "transparent",
+                  borderBottomWidth: chartTab === "expense" ? 1 : 0,
+                  borderBottomColor: chartTab === "expense" ? colors.surface : "transparent",
+                  position: "relative",
+                  zIndex: chartTab === "expense" ? 3 : 1,
+                  opacity: chartTab === "expense" ? 1 : 0.65,
+                }}
+              >
+                <Text style={{ fontSize: 13 }}>🍩</Text>
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: chartTab === "expense" ? "700" : "500",
+                    color: chartTab === "expense" ? colors.text : colors.textMuted,
+                  }}
+                >
+                  Share of Spending
                 </Text>
-              )}
+              </Pressable>
+
+              {/* Tab 2: Income */}
+              <Pressable
+                onPress={() => { setChartTab("income"); setSelectedIncomeCategory(null); }}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 7,
+                  paddingHorizontal: 16,
+                  paddingVertical: 9,
+                  backgroundColor: chartTab === "income" ? colors.surface : colors.surfaceRaised,
+                  borderTopLeftRadius: 10,
+                  borderTopRightRadius: 10,
+                  borderWidth: 1,
+                  borderColor: chartTab === "income" ? colors.border : "transparent",
+                  borderBottomWidth: chartTab === "income" ? 1 : 0,
+                  borderBottomColor: chartTab === "income" ? colors.surface : "transparent",
+                  position: "relative",
+                  zIndex: chartTab === "income" ? 3 : 1,
+                  opacity: chartTab === "income" ? 1 : 0.65,
+                }}
+              >
+                <Text style={{ fontSize: 13 }}>💰</Text>
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: chartTab === "income" ? "700" : "500",
+                    color: chartTab === "income" ? colors.text : colors.textMuted,
+                  }}
+                >
+                  Income
+                </Text>
+              </Pressable>
             </View>
+
+            {/* Expense Chart */}
+            {chartTab === "expense" && (
+              <View style={[s.reportCard, cardShadow, { borderTopLeftRadius: 0 }]}>
+                {rows.length === 0 ? (
+                  <Text style={[s.dateSub, { textAlign: "center", paddingVertical: 20 }]}>No expenses recorded this month.</Text>
+                ) : (
+                  <>
+                    <DonutChart
+                      rows={rows}
+                      selectedCategory={selectedCategory}
+                      onSelectCategory={setSelectedCategory}
+                    />
+                    {selectedCategory ? (
+                      <View style={{ marginTop: 16, width: "100%" }}>
+                        <Text style={[s.entryTitle, { marginBottom: 4 }]}>
+                          {selectedCategory} — {monthName}
+                        </Text>
+                        <Text style={[s.dateSub, { marginBottom: 8 }]}>
+                          Total: ₹{rows.find((r) => r.category === selectedCategory)?.total?.toFixed(0) ?? "0"}
+                        </Text>
+                        {categoryHistory.length === 0 ? (
+                          <Text style={s.dateSub}>No spending recorded for this category this month.</Text>
+                        ) : (
+                          categoryHistory.map((entry) => (
+                            <View
+                              key={entry.id}
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "flex-start",
+                                justifyContent: "space-between",
+                                paddingVertical: 10,
+                                borderTopWidth: 1,
+                                borderTopColor: colors.border,
+                                gap: 10,
+                              }}
+                            >
+                              <Text style={[s.dateSub, { width: 78, marginTop: 2 }]}>{shortDate(entry.date)}</Text>
+                              <View style={{ flex: 1 }}>
+                                <Text style={s.entryTitle}>{entry.note || entry.title}</Text>
+                                {!!entry.note && <Text style={s.dateSub}>{entry.title}</Text>}
+                              </View>
+                              <Text style={[s.barAmount, { width: "auto", marginTop: 2 }]}>₹{Number(entry.amount).toFixed(0)}</Text>
+                            </View>
+                          ))
+                        )}
+                      </View>
+                    ) : (
+                      <Text style={[s.dateSub, { marginTop: 12, textAlign: "center" }]}>
+                        Tap a category to see each expense and the note you wrote.
+                      </Text>
+                    )}
+                  </>
+                )}
+              </View>
+            )}
+
+            {/* Income Chart */}
+            {chartTab === "income" && (
+              <View style={[s.reportCard, cardShadow]}>
+                {incomeRows.length === 0 ? (
+                  <Text style={[s.dateSub, { textAlign: "center", paddingVertical: 20 }]}>No income recorded this month.</Text>
+                ) : (
+                  <>
+                    <DonutChart
+                      rows={incomeRows}
+                      selectedCategory={selectedIncomeCategory}
+                      onSelectCategory={setSelectedIncomeCategory}
+                      centerLabel="Total Income"
+                      centerIcon="💰"
+                    />
+                    {selectedIncomeCategory ? (
+                      <View style={{ marginTop: 16, width: "100%" }}>
+                        <Text style={[s.entryTitle, { marginBottom: 4 }]}>
+                          {selectedIncomeCategory} — {monthName}
+                        </Text>
+                        <Text style={[s.dateSub, { marginBottom: 8 }]}>
+                          Total: ₹{incomeRows.find((r) => r.category === selectedIncomeCategory)?.total?.toFixed(0) ?? "0"}
+                        </Text>
+                        {incomeCategoryHistory.length === 0 ? (
+                          <Text style={s.dateSub}>No income recorded for this category this month.</Text>
+                        ) : (
+                          incomeCategoryHistory.map((entry) => (
+                            <View
+                              key={entry.id}
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "flex-start",
+                                justifyContent: "space-between",
+                                paddingVertical: 10,
+                                borderTopWidth: 1,
+                                borderTopColor: colors.border,
+                                gap: 10,
+                              }}
+                            >
+                              <Text style={[s.dateSub, { width: 78, marginTop: 2 }]}>{shortDate(entry.date)}</Text>
+                              <View style={{ flex: 1 }}>
+                                <Text style={s.entryTitle}>{entry.note || entry.title}</Text>
+                                {!!entry.note && <Text style={s.dateSub}>{entry.title}</Text>}
+                              </View>
+                              <Text style={[s.barAmount, { width: "auto", marginTop: 2, color: colors.income }]}>
+                                +₹{Number(entry.amount).toFixed(0)}
+                              </Text>
+                            </View>
+                          ))
+                        )}
+                      </View>
+                    ) : (
+                      <Text style={[s.dateSub, { marginTop: 12, textAlign: "center" }]}>
+                        Tap a category to see each income source.
+                      </Text>
+                    )}
+                  </>
+                )}
+              </View>
+            )}
           </>
         )}
       </ScrollView>
@@ -5007,8 +5260,32 @@ const PRESET_AVATARS = [
 function ProfileModal({ visible, onClose, authData, onUpdateUser, onSignOut, themeMode, onToggleTheme, onSync, syncing, syncNote, lastSyncAt }) {
   const user = authData?.user || { name: "Friend", email: "" };
   const [activeTab, setActiveTab] = useState("avatar");
-  const [customUrl, setCustomUrl] = useState("");
+  const [pickingPhoto, setPickingPhoto] = useState(false);
   const [notificationsEnabled, setNotificationsFlag] = useState(true);
+
+  async function pickProfilePhoto() {
+    try {
+      setPickingPhoto(true);
+      const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (status !== "granted") {
+        notify("Permission needed", "Please allow photo library access to set a profile picture.");
+        return;
+      }
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images"],
+        allowsEditing: true,
+        aspect: [1, 1],
+        quality: 0.85,
+      });
+      if (!result.canceled && result.assets?.[0]?.uri) {
+        onUpdateUser({ ...user, picture: result.assets[0].uri });
+      }
+    } catch (err) {
+      notify("Couldn't pick photo", err?.message || "Try again.");
+    } finally {
+      setPickingPhoto(false);
+    }
+  }
 
   useEffect(() => {
     if (!visible) return;
@@ -5058,64 +5335,24 @@ function ProfileModal({ visible, onClose, authData, onUpdateUser, onSignOut, the
 
             {/* Navigation Options List */}
             <View style={s.profileOptionsContainer}>
-              {/* Option 1: Profile & Avatar */}
+              {/* Option 1: Profile Picture — upload from device */}
               <TouchableOpacity
-                onPress={() => setActiveTab(activeTab === "avatar" ? null : "avatar")}
-                style={[s.profileOptionCard, activeTab === "avatar" && s.profileOptionCardActive]}
+                onPress={pickProfilePhoto}
+                disabled={pickingPhoto}
+                style={[s.profileOptionCard, { opacity: pickingPhoto ? 0.6 : 1 }]}
                 activeOpacity={0.8}
               >
                 <View style={s.profileOptionIconWrap}>
                   <Text style={{ fontSize: 20 }}>🖼️</Text>
                 </View>
                 <View style={{ flex: 1 }}>
-                  <Text style={s.profileOptionTitle}>Profile Picture</Text>
-                  <Text style={s.profileOptionSub}>Choose an avatar or paste custom photo URL</Text>
+                  <Text style={s.profileOptionTitle}>Change Profile Picture</Text>
+                  <Text style={s.profileOptionSub}>
+                    {pickingPhoto ? "Opening photo library..." : "Upload a photo from your device"}
+                  </Text>
                 </View>
-                <Text style={{ color: colors.textMuted, fontSize: 16 }}>{activeTab === "avatar" ? "▲" : "▼"}</Text>
+                <Text style={{ color: colors.textMuted, fontSize: 16 }}>📷</Text>
               </TouchableOpacity>
-
-              {/* Avatar Selector Dropdown */}
-              {activeTab === "avatar" && (
-                <View style={s.avatarSelectionBox}>
-                  <Text style={[s.label, { marginTop: 0 }]}>Select Character Avatar:</Text>
-                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10, paddingVertical: 4 }}>
-                    {PRESET_AVATARS.map((av) => (
-                      <TouchableOpacity
-                        key={av.id}
-                        onPress={() => {
-                          onUpdateUser({ ...user, picture: av.uri });
-                        }}
-                        style={[s.avatarThumbnailWrap, user.picture === av.uri && s.avatarThumbnailWrapSelected]}
-                      >
-                        <Image source={{ uri: av.uri }} style={s.avatarThumbnail} />
-                        <Text style={s.avatarLabel}>{av.name}</Text>
-                      </TouchableOpacity>
-                    ))}
-                  </ScrollView>
-
-                  <Text style={[s.label, { marginTop: 10 }]}>Or Paste Custom Image URL:</Text>
-                  <View style={{ flexDirection: "row", gap: 8 }}>
-                    <TextInput
-                      value={customUrl}
-                      onChangeText={setCustomUrl}
-                      placeholder="https://example.com/avatar.png"
-                      placeholderTextColor={colors.textFaint}
-                      style={[s.input, { flex: 1 }]}
-                    />
-                    <Pressable
-                      onPress={() => {
-                        if (customUrl.trim()) {
-                          onUpdateUser({ ...user, picture: customUrl.trim() });
-                          setCustomUrl("");
-                        }
-                      }}
-                      style={[s.saveBtn, { marginTop: 0, paddingHorizontal: 16, backgroundColor: colors.streakOrange }]}
-                    >
-                      <Text style={s.saveBtnText}>Apply</Text>
-                    </Pressable>
-                  </View>
-                </View>
-              )}
 
               {/* Option 2: Theme */}
               <TouchableOpacity
@@ -6214,6 +6451,7 @@ export default function App() {
   const [lastSyncAt, setLastSyncAt] = useState(null);
   const [dataEpoch, setDataEpoch] = useState(0);
   const [dbError, setDbError] = useState(null);
+  const [signingOut, setSigningOut] = useState(false);
 
   const isExpoGo =
     Constants.appOwnership === AppOwnership?.Expo ||
@@ -6230,12 +6468,12 @@ export default function App() {
       "https://www.googleapis.com/auth/userinfo.profile",
       "https://www.googleapis.com/auth/userinfo.email",
       "https://www.googleapis.com/auth/spreadsheets",
-      "https://www.googleapis.com/auth/drive.file",
+      "https://www.googleapis.com/auth/drive",
       "https://www.googleapis.com/auth/calendar.events",
     ],
     selectAccount: false,
     extraParams: {
-      access_type: "offline",
+      ...(Platform.OS !== "web" ? { access_type: "offline" } : {}),
       prompt: "select_account consent",
     },
   });
@@ -6469,6 +6707,14 @@ export default function App() {
   }
 
   async function handleSignOut() {
+    setSigningOut(true);
+    // Auto-sync before clearing credentials so data lands in Sheets
+    try {
+      const email = authData?.user?.email;
+      if (email && authData?.token && authData.token !== "demo-token") {
+        await syncIfNeeded({ force: true, email });
+      }
+    } catch (_) {}
     googleSignInToken = null;
     authDecisionLocked = false;
     await clearAuthData();
@@ -6477,6 +6723,7 @@ export default function App() {
     setTab("home");
     setSyncNote("");
     setDataEpoch((n) => n + 1);
+    setSigningOut(false);
     setAuthStep("login");
   }
 
@@ -6539,9 +6786,22 @@ export default function App() {
   if (!ready || authStep === "loading") {
     return (
       <GestureHandlerRootView style={{ flex: 1 }}>
+        <StatusBar barStyle="light-content" backgroundColor="#0D0A12" />
+        <ZenitsuLoader statusMessage="Preparing your database..." />
+      </GestureHandlerRootView>
+    );
+  }
+
+  if (signingOut) {
+    return (
+      <GestureHandlerRootView style={{ flex: 1 }}>
         <StatusBar barStyle={statusBarStyle} backgroundColor={colors.bg} />
-        <View style={[s.screen, { alignItems: "center", justifyContent: "center" }]}>
-          <Text style={{ color: colors.textMuted }}>Loading Winnie… 🐾</Text>
+        <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: colors.bg, gap: 16 }}>
+          <Text style={{ fontSize: 32 }}>👋</Text>
+          <Text style={{ color: colors.text, fontSize: 18, fontWeight: "700" }}>Signing out...</Text>
+          <Text style={{ color: colors.textMuted, fontSize: 13, textAlign: "center", paddingHorizontal: 32 }}>
+            Syncing your data to Google Sheets before leaving. Just a moment!
+          </Text>
         </View>
       </GestureHandlerRootView>
     );
@@ -6606,7 +6866,8 @@ export default function App() {
         }}
       >
         <ZoomContainer key={themeMode}>
-          <View style={s.screen}>
+          <View style={Platform.OS === "web" ? { flex: 1, alignItems: "center", backgroundColor: colors.bg } : { flex: 1 }}>
+          <View style={[s.screen, Platform.OS === "web" && { maxWidth: 480, width: "100%" }]}>
             <StatusBar barStyle={statusBarStyle} backgroundColor={colors.bg} />
             {dbError ? (
               <Text style={{ color: colors.negative, paddingHorizontal: 20, paddingTop: 8 }}>
@@ -6685,6 +6946,7 @@ export default function App() {
                 } catch (_) {}
               }}
             />
+          </View>
           </View>
         </ZoomContainer>
       </AppContext.Provider>
@@ -6967,8 +7229,8 @@ function createAppStyles(colors) {
   monthLabel: { color: colors.text, fontSize: 17, fontWeight: "800" },
   dateSub: { color: colors.textMuted, fontSize: 12, marginTop: 2 },
   arrow: { color: colors.textMuted, fontSize: 24, paddingHorizontal: 8 },
-  weekRow: { flexDirection: "row", justifyContent: "space-around", marginTop: 14, marginBottom: 8 },
-  weekLabel: { color: colors.textFaint, fontSize: 11, fontWeight: "700", width: 32, textAlign: "center" },
+  weekRow: { flexDirection: "row", marginTop: 14, marginBottom: 8 },
+  weekLabel: { color: colors.textFaint, fontSize: 11, fontWeight: "700", width: "14.28%", textAlign: "center" },
   calendarGrid: { flexDirection: "row", flexWrap: "wrap" },
   dayCell: { width: "14.28%", aspectRatio: 1, padding: 2, alignItems: "center", justifyContent: "center" },
   dayCircleRound: {
@@ -7299,7 +7561,7 @@ function createAppStyles(colors) {
 
   reportMetricsRow: { flexDirection: "row", justifyContent: "space-between" },
   reportMetricCol: { flex: 1 },
-  reportMetricValue: { fontSize: 13, fontWeight: "800", marginTop: 4 },
+  reportMetricValue: { fontSize: 12, fontWeight: "800", marginTop: 4 },
   reportCard: {
     backgroundColor: colors.surface,
     borderRadius: 18,
@@ -7399,12 +7661,15 @@ function createAppStyles(colors) {
   authScreen: {
     flex: 1,
     backgroundColor: colors.bg,
+    alignItems: "center",
   },
   authScrollContent: {
     paddingHorizontal: 24,
     paddingTop: TOP_INSET + 24,
     paddingBottom: BOTTOM_INSET + 32,
     alignItems: "center",
+    width: "100%",
+    maxWidth: 480,
   },
   authLogoBox: {
     width: 90,
