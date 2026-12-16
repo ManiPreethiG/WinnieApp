@@ -1,14 +1,10 @@
 import React, { useRef } from "react";
-import { StyleSheet, Animated, Dimensions, Platform, View } from "react-native";
+import { StyleSheet, Animated, useWindowDimensions, Platform, View } from "react-native";
 import {
   GestureHandlerRootView,
   PinchGestureHandler,
   State,
 } from "react-native-gesture-handler";
-
-const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get("window");
-const CENTER_X = SCREEN_WIDTH / 2;
-const CENTER_Y = SCREEN_HEIGHT / 2;
 
 const MAX_SCALE = 3.5;
 
@@ -20,12 +16,16 @@ const MAX_SCALE = 3.5;
  * - On release: fluidly springs back to normal size (scale: 1, offset: 0).
  */
 export default function ZoomContainer({ children }) {
+  const { width: screenWidth, height: screenHeight } = useWindowDimensions();
+  const centerX = screenWidth / 2;
+  const centerY = screenHeight / 2;
+
   const scale = useRef(new Animated.Value(1)).current;
   const translateX = useRef(new Animated.Value(0)).current;
   const translateY = useRef(new Animated.Value(0)).current;
 
-  const startFocalX = useRef(CENTER_X);
-  const startFocalY = useRef(CENTER_Y);
+  const startFocalX = useRef(centerX);
+  const startFocalY = useRef(centerY);
 
   function clamp(val, min, max) {
     return Math.min(Math.max(val, min), max);
@@ -46,12 +46,12 @@ export default function ZoomContainer({ children }) {
     }
 
     // Maximum shift allowed so content edges stay bounded to the screen
-    const maxTx = (SCREEN_WIDTH * (targetScale - 1)) / 2;
-    const maxTy = (SCREEN_HEIGHT * (targetScale - 1)) / 2;
+    const maxTx = (screenWidth * (targetScale - 1)) / 2;
+    const maxTy = (screenHeight * (targetScale - 1)) / 2;
 
     // Shift to keep the focal point under fingers
-    const focalShiftX = (CENTER_X - startFocalX.current) * (targetScale - 1);
-    const focalShiftY = (CENTER_Y - startFocalY.current) * (targetScale - 1);
+    const focalShiftX = (centerX - startFocalX.current) * (targetScale - 1);
+    const focalShiftY = (centerY - startFocalY.current) * (targetScale - 1);
 
     // Follow fingers movement
     const fingerDeltaX = focalX - startFocalX.current;
@@ -69,8 +69,8 @@ export default function ZoomContainer({ children }) {
     const { state, oldState, focalX, focalY } = event.nativeEvent;
 
     if (state === State.BEGAN || state === State.ACTIVE) {
-      startFocalX.current = focalX || CENTER_X;
-      startFocalY.current = focalY || CENTER_Y;
+      startFocalX.current = focalX || centerX;
+      startFocalY.current = focalY || centerY;
     }
 
     // When fingers are lifted, smoothly spring back to normal size (Instagram / WhatsApp behavior)

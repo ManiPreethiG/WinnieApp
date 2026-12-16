@@ -4,14 +4,14 @@ import {
   Text,
   StyleSheet,
   Animated,
-  Dimensions,
+  useWindowDimensions,
   Image,
   Platform,
 } from "react-native";
 import Svg, { Path, Polygon, G, Defs, LinearGradient, Stop } from "react-native-svg";
 
 export default function ZenitsuLoader({ statusMessage = "Loading Winnie..." }) {
-  const windowWidth = Dimensions.get("window").width;
+  const { width: windowWidth } = useWindowDimensions();
   const TRACK_WIDTH = Math.min(320, windowWidth - 48);
   const ZENITSU_SIZE = 96;
   const TRAVEL_DISTANCE = TRACK_WIDTH - ZENITSU_SIZE + 10;

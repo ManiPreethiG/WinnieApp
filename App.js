@@ -34,7 +34,6 @@ import {
   Image,
   AppState,
   Switch,
-  Dimensions,
   useWindowDimensions,
 } from "react-native";
 import * as SQLite from "expo-sqlite";
@@ -49,6 +48,7 @@ import Constants, { AppOwnership } from "expo-constants";
 import ZoomContainer from "./src/components/ZoomContainer";
 import EditableImage from "./src/components/EditableImage";
 import ZenitsuLoader from "./src/components/ZenitsuLoader";
+import RadialCategoryMenu from "./src/components/RadialCategoryMenu";
 import { setThemeColors as setSharedThemeColors } from "./src/constants/theme";
 import * as ImagePicker from "expo-image-picker";
 let Notifications = null;
@@ -233,6 +233,12 @@ function applyTheme(mode) {
   Object.assign(colors, target);
   setSharedThemeColors(mode);
   s = createAppStyles(colors);
+  if (Platform.OS === "web" && typeof document !== "undefined") {
+    document.documentElement.style.backgroundColor = target.bg;
+    if (document.body) document.body.style.backgroundColor = target.bg;
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) themeMeta.setAttribute("content", target.bg);
+  }
 }
 
 function hslToHex(h, satPercent, lightPercent) {
@@ -262,8 +268,104 @@ function isFutureDate(dateStr) {
 }
 
 const TOP_INSET = Platform.OS === "web" ? 14 : Platform.OS === "android" ? StatusBar.currentHeight || 26 : 48;
-const BOTTOM_INSET = 28;
-const TAB_BAR_HEIGHT = Platform.OS === "ios" ? 108 : 96;
+const BOTTOM_INSET = Platform.OS === "web" ? 18 : 28;
+
+function readWebSafeInsets() {
+  if (Platform.OS !== "web" || typeof window === "undefined" || typeof document === "undefined") {
+    return { top: 0, bottom: 0, left: 0, right: 0 };
+  }
+  const cs = window.getComputedStyle(document.documentElement);
+  const parsePx = (value) => {
+    const num = parseFloat(value);
+    return Number.isFinite(num) ? num : 0;
+  };
+  return {
+    top: parsePx(cs.getPropertyValue("--sat")),
+    bottom: parsePx(cs.getPropertyValue("--sab")),
+    left: parsePx(cs.getPropertyValue("--sal")),
+    right: parsePx(cs.getPropertyValue("--sar")),
+  };
+}
+
+function useResponsiveLayout() {
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
+  const [webInsets, setWebInsets] = useState(() => readWebSafeInsets());
+  const [vvHeight, setVvHeight] = useState(() =>
+    Platform.OS === "web" && typeof window !== "undefined" && window.visualViewport
+      ? Math.round(window.visualViewport.height)
+      : 0
+  );
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || typeof window === "undefined") return;
+    const syncViewport = () => {
+      setWebInsets(readWebSafeInsets());
+      if (window.visualViewport) {
+        setVvHeight(Math.round(window.visualViewport.height));
+      }
+    };
+    syncViewport();
+    window.addEventListener("resize", syncViewport);
+    window.addEventListener("orientationchange", syncViewport);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", syncViewport);
+    }
+    return () => {
+      window.removeEventListener("resize", syncViewport);
+      window.removeEventListener("orientationchange", syncViewport);
+      if (window.visualViewport) {
+        window.visualViewport.removeEventListener("resize", syncViewport);
+      }
+    };
+  }, []);
+
+  const effectiveHeight =
+    Platform.OS === "web" && vvHeight > 0 ? Math.min(winHeight, vvHeight) : winHeight;
+  const isSmallPhone = winWidth < 360;
+  const isTablet = winWidth >= 768;
+  const isDesktop = winWidth >= 1024;
+
+  const topInset =
+    Platform.OS === "web"
+      ? webInsets.top > 0
+        ? Math.round(webInsets.top + 6)
+        : isTablet
+        ? 16
+        : 12
+      : TOP_INSET;
+
+  const bottomInset =
+    Platform.OS === "web"
+      ? webInsets.bottom > 0
+        ? Math.round(webInsets.bottom + 8)
+        : 16
+      : BOTTOM_INSET;
+
+  const horizontalPadding = isDesktop ? 28 : isTablet ? 24 : isSmallPhone ? 14 : 20;
+  const containerWidth =
+    Platform.OS === "web"
+      ? isDesktop
+        ? Math.min(winWidth, 960)
+        : isTablet
+        ? Math.min(winWidth, 740)
+        : winWidth
+      : winWidth;
+  const containerLeft =
+    Platform.OS === "web" ? Math.max(0, Math.round((winWidth - containerWidth) / 2)) : 0;
+
+  return {
+    winWidth,
+    winHeight: effectiveHeight,
+    topInset,
+    bottomInset,
+    horizontalPadding,
+    containerWidth,
+    containerLeft,
+    isSmallPhone,
+    isTablet,
+    isDesktop,
+  };
+}
 
 const cardShadow = {
   shadowColor: "#000",
@@ -2005,38 +2107,150 @@ async function setMonthPeriodDays(monthPrefix, newDates) {
 const AppContext = React.createContext({
   openProfile: () => {},
   userProfile: null,
+  openRadialMenu: () => {},
+  activeCategory: null,
+  categoryTabs: [],
+  activeTab: "home",
+  onSelectTab: () => {},
+  layout: {
+    winWidth: 390,
+    winHeight: 844,
+    topInset: TOP_INSET,
+    bottomInset: BOTTOM_INSET,
+    horizontalPadding: 20,
+    containerWidth: 390,
+    containerLeft: 0,
+    isSmallPhone: false,
+    isTablet: false,
+    isDesktop: false,
+  },
 });
 
-// ───────────── HEADER & MENU BUTTON ─────────────
+function useAppLayout() {
+  return React.useContext(AppContext).layout;
+}
+
+// ───────────── HEADER, LEFT MENU ICON & CHROME CATEGORY TABS ─────────────
 function ScreenHeader({ title, iconKey, onProfilePress, userProfile }) {
   const ctx = React.useContext(AppContext);
   const handleProfilePress = onProfilePress || ctx.openProfile;
   const profile = userProfile || ctx.userProfile;
+  const {
+    openRadialMenu,
+    activeCategory,
+    categoryTabs = [],
+    activeTab,
+    onSelectTab,
+    layout,
+  } = ctx;
+
+  const hasMultipleTabs = categoryTabs.length > 1;
+  const topPad = (layout?.topInset ?? TOP_INSET) + 10;
+  const hPad = layout?.horizontalPadding ?? 20;
 
   return (
-    <View style={s.headerContainer}>
-      <View style={{ flex: 1, flexDirection: "row", alignItems: "center" }}>
-        {iconKey && APP_ICONS[iconKey] && (
-          <Image source={APP_ICONS[iconKey]} style={s.headerIcon} />
-        )}
-        <Text style={s.headerTitleText} numberOfLines={1}>{title}</Text>
-      </View>
-      <TouchableOpacity
-        onPress={handleProfilePress}
-        style={s.profileHeaderBtn}
-        hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-        activeOpacity={0.7}
+    <View style={{ backgroundColor: colors.surface }}>
+      <View
+        style={[
+          s.headerContainer,
+          {
+            paddingTop: topPad,
+            paddingHorizontal: hPad,
+            paddingBottom: hasMultipleTabs ? 10 : 12,
+          },
+          !hasMultipleTabs && { borderBottomWidth: 1, borderBottomColor: colors.border },
+        ]}
       >
-        {profile?.picture ? (
-          <Image source={{ uri: profile.picture }} style={s.profileHeaderAvatar} />
-        ) : (
-          <View style={s.profileHeaderPlaceholder}>
-            <Text style={s.profileHeaderInitial}>
-              {(profile?.name || "W")[0].toUpperCase()}
-            </Text>
+        <View style={{ flex: 1, flexDirection: "row", alignItems: "center" }}>
+          {iconKey && APP_ICONS[iconKey] && (
+            <Image source={APP_ICONS[iconKey]} style={s.headerIcon} />
+          )}
+          <View style={{ flex: 1 }}>
+            <Text style={s.headerTitleText} numberOfLines={1}>{title}</Text>
+            {activeCategory ? (
+              <Text style={s.headerCategorySub} numberOfLines={1}>
+                {activeCategory.label}
+              </Text>
+            ) : null}
           </View>
-        )}
-      </TouchableOpacity>
+        </View>
+
+        <TouchableOpacity
+          onPress={handleProfilePress}
+          style={s.profileHeaderBtn}
+          hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+          activeOpacity={0.7}
+        >
+          {profile?.picture ? (
+            <Image source={{ uri: profile.picture }} style={s.profileHeaderAvatar} />
+          ) : (
+            <View style={s.profileHeaderPlaceholder}>
+              <Text style={s.profileHeaderInitial}>
+                {(profile?.name || "W")[0].toUpperCase()}
+              </Text>
+            </View>
+          )}
+        </TouchableOpacity>
+      </View>
+
+      {/* Chrome-style Tab Switcher for Category Sub-Pages */}
+      {hasMultipleTabs && (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "flex-end",
+            paddingHorizontal: Math.max(10, hPad - 6),
+            paddingTop: 4,
+            gap: 4,
+            backgroundColor: colors.surface,
+            borderBottomWidth: 1,
+            borderBottomColor: colors.border,
+            zIndex: 10,
+          }}
+        >
+          {categoryTabs.map((t) => {
+            const isActive = activeTab === t.key;
+            return (
+              <Pressable
+                key={t.key}
+                onPress={() => onSelectTab(t.key)}
+                style={{
+                  flex: 1,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 6,
+                  paddingHorizontal: 10,
+                  paddingVertical: 9,
+                  backgroundColor: isActive ? colors.bg : colors.surfaceRaised,
+                  borderTopLeftRadius: 10,
+                  borderTopRightRadius: 10,
+                  borderWidth: 1,
+                  borderColor: isActive ? colors.border : "transparent",
+                  borderBottomWidth: isActive ? 1 : 0,
+                  borderBottomColor: isActive ? colors.bg : "transparent",
+                  marginBottom: isActive ? -1 : 0,
+                  position: "relative",
+                  zIndex: isActive ? 3 : 1,
+                  opacity: isActive ? 1 : 0.65,
+                }}
+              >
+                <Text style={{ fontSize: 13 }}>{t.icon}</Text>
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: isActive ? "700" : "500",
+                    color: isActive ? colors.text : colors.textMuted,
+                  }}
+                  numberOfLines={1}
+                >
+                  {t.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      )}
     </View>
   );
 }
@@ -2735,6 +2949,7 @@ function getGreeting() {
 }
 
 function HomeScreen({ onRitualTapped }) {
+  const layout = useAppLayout();
   const todayStr = todayISO();
   const [selectedDate, setSelectedDate] = useState(todayISO());
   const weekDays = getWeekDaysForDate(selectedDate);
@@ -2792,7 +3007,7 @@ function HomeScreen({ onRitualTapped }) {
   return (
     <View style={s.screen}>
       <ScreenHeader title={getGreeting()} iconKey="home" />
-      <ScrollView contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: BOTTOM_INSET + 30 + TAB_BAR_HEIGHT }}>
+      <ScrollView contentContainerStyle={{ paddingHorizontal: layout.horizontalPadding, paddingBottom: layout.bottomInset + 108 }}>
         {/* HERO BANNER WITH CHARACTER IMAGE */}
         <View style={s.bannerCard}>
           <EditableImage
@@ -2884,6 +3099,7 @@ function HomeScreen({ onRitualTapped }) {
 
 // ───────────── PROGRESS SCREEN ─────────────
 function ProgressScreen() {
+  const layout = useAppLayout();
   const [streakStats, setStreakStats] = useState({ currentStreak: 0, highestStreak: 0, activeSet: new Set() });
   const [monthDate, setMonthDate] = useState(() => {
     const t = new Date();
@@ -2967,7 +3183,7 @@ function ProgressScreen() {
         behavior={Platform.OS === "ios" ? "padding" : undefined}
         keyboardVerticalOffset={Platform.OS === "ios" ? 10 : 0}
       >
-        <ScrollView contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: BOTTOM_INSET + 40 + TAB_BAR_HEIGHT }}>
+        <ScrollView contentContainerStyle={{ paddingHorizontal: layout.horizontalPadding, paddingBottom: layout.bottomInset + 108 }}>
           {/* MOTIVATION ART BANNER */}
           <View style={s.bannerCard}>
             <EditableImage
@@ -3184,6 +3400,7 @@ function ProgressScreen() {
 
 // ───────────── HEALTH SCREEN (PERIOD TRACKER) ─────────────
 function HealthScreen() {
+  const layout = useAppLayout();
   const [monthDate, setMonthDate] = useState(() => {
     const t = new Date();
     return new Date(t.getFullYear(), t.getMonth(), 1);
@@ -3222,7 +3439,7 @@ function HealthScreen() {
   return (
     <View style={s.screen}>
       <ScreenHeader title="Period Tracker" iconKey="health" />
-      <ScrollView contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: BOTTOM_INSET + 40 + TAB_BAR_HEIGHT }}>
+      <ScrollView contentContainerStyle={{ paddingHorizontal: layout.horizontalPadding, paddingBottom: layout.bottomInset + 108 }}>
         {/* BANNER ART FOR PERIOD TRACKER */}
         <View style={s.bannerCard}>
           <EditableImage
@@ -3776,6 +3993,7 @@ function EntryCard({ entry, onDeleted, onEdit, interactive = true, showDate = fa
 
 // ───────────── EXPENSES SCREEN ─────────────
 function ExpensesScreen({ focusKey }) {
+  const layout = useAppLayout();
   const [date, setDate] = useState(todayISO());
   const [entries, setEntries] = useState([]);
   const [carriedForward, setCarriedForward] = useState(0);
@@ -3817,7 +4035,7 @@ function ExpensesScreen({ focusKey }) {
         data={entries}
         keyExtractor={(item) => String(item.id)}
         renderItem={({ item }) => <EntryCard entry={item} onDeleted={load} onEdit={handleEditRequest} />}
-        contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: BOTTOM_INSET + 90 + TAB_BAR_HEIGHT }}
+        contentContainerStyle={{ paddingHorizontal: layout.horizontalPadding, paddingBottom: layout.bottomInset + 108 }}
         ListHeaderComponent={
           <View>
             {/* HERO BANNER FOR EXPENSES */}
@@ -3879,7 +4097,7 @@ function ExpensesScreen({ focusKey }) {
         }
       />
 
-      <Pressable style={[s.fab, cardShadow, { bottom: BOTTOM_INSET + 20 + TAB_BAR_HEIGHT }]} onPress={handleAddNew}>
+      <Pressable style={[s.fab, cardShadow, { bottom: layout.bottomInset + 20 }]} onPress={handleAddNew}>
         <Text style={s.fabText}>+</Text>
       </Pressable>
 
@@ -4141,6 +4359,7 @@ function RitualReportCalendar({ ritual, monthDate, onToggleDay }) {
 }
 
 function ExpenseReportsScreen() {
+  const layout = useAppLayout();
   const [month, setMonth] = useState(() => new Date(new Date().getFullYear(), new Date().getMonth(), 1));
   const [rows, setRows] = useState([]);
   const [summary, setSummary] = useState({ income: 0, expense: 0, carriedForward: 0 });
@@ -4358,7 +4577,7 @@ function ExpenseReportsScreen() {
   return (
     <View style={s.screen}>
       <ScreenHeader title="Reports" iconKey="reports" />
-      <ScrollView contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: BOTTOM_INSET + 30 + TAB_BAR_HEIGHT }}>
+      <ScrollView contentContainerStyle={{ paddingHorizontal: layout.horizontalPadding, paddingBottom: layout.bottomInset + 108 }}>
         {/* HERO BANNER FOR REPORTS */}
         <View style={s.bannerCard}>
           <EditableImage
@@ -5090,6 +5309,7 @@ function BuyPriorityList({ items, affordFor, onToggle, onDelete, onEdit, onReord
 }
 
 function BuyScreen() {
+  const layout = useAppLayout();
   const [items, setItems] = useState([]);
   const [currentBalance, setCurrentBalance] = useState(0);
   const [editorOpen, setEditorOpen] = useState(false);
@@ -5155,7 +5375,7 @@ function BuyScreen() {
       <ScreenHeader title="Buy List 🛒" iconKey="buy" />
 
       <ScrollView
-        contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: BOTTOM_INSET + 100 + TAB_BAR_HEIGHT }}
+        contentContainerStyle={{ paddingHorizontal: layout.horizontalPadding, paddingBottom: layout.bottomInset + 108 }}
         keyboardShouldPersistTaps="handled"
       >
         <View style={s.bannerCard}>
@@ -5223,7 +5443,7 @@ function BuyScreen() {
       </ScrollView>
 
       <Pressable
-        style={[s.fab, cardShadow, { backgroundColor: "#4ADE80", bottom: BOTTOM_INSET + 20 + TAB_BAR_HEIGHT }]}
+        style={[s.fab, cardShadow, { backgroundColor: "#4ADE80", bottom: layout.bottomInset + 20 }]}
         onPress={openNewItem}
       >
         <Text style={s.fabText}>+</Text>
@@ -5893,6 +6113,7 @@ function TaskEditorModal({ visible, task, onClose, onSaved }) {
 
 // ───────────── TASKS SCREEN ─────────────
 function TasksScreen() {
+  const layout = useAppLayout();
   const [tasks, setTasks] = useState([]);
   const [filter, setFilter] = useState("all");
   const [categoryFilter, setCategoryFilter] = useState("All");
@@ -5945,7 +6166,7 @@ function TasksScreen() {
       <ScreenHeader title="Tasks & Reminders" iconKey="tasks" />
 
       <ScrollView
-        contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: BOTTOM_INSET + 90 + TAB_BAR_HEIGHT }}
+        contentContainerStyle={{ paddingHorizontal: layout.horizontalPadding, paddingBottom: layout.bottomInset + 108 }}
         showsVerticalScrollIndicator={false}
       >
         {/* Banner */}
@@ -6108,7 +6329,7 @@ function TasksScreen() {
 
       {/* FAB */}
       <Pressable
-        style={[s.fab, cardShadow, { backgroundColor: "#38BDF8", bottom: BOTTOM_INSET + 20 + TAB_BAR_HEIGHT }]}
+        style={[s.fab, cardShadow, { backgroundColor: "#38BDF8", bottom: layout.bottomInset + 20 }]}
         onPress={() => {
           setEditingTask(null);
           setEditorOpen(true);
@@ -6179,6 +6400,7 @@ function NoteEditor({ visible, note, onClose, onSaved }) {
 }
 
 function NotesScreen() {
+  const layout = useAppLayout();
   const [notes, setNotes] = useState([]);
   const [editorOpen, setEditorOpen] = useState(false);
   const [selected, setSelected] = useState(null);
@@ -6193,7 +6415,7 @@ function NotesScreen() {
       <FlatList
         data={notes}
         keyExtractor={(item) => String(item.id)}
-        contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: BOTTOM_INSET + 90 + TAB_BAR_HEIGHT }}
+        contentContainerStyle={{ paddingHorizontal: layout.horizontalPadding, paddingBottom: layout.bottomInset + 108 }}
         ListHeaderComponent={
           <View style={{ paddingTop: 10 }}>
             {/* HERO BANNER FOR NOTES */}
@@ -6256,7 +6478,7 @@ function NotesScreen() {
         }
       />
       <Pressable
-        style={[s.fab, cardShadow, { backgroundColor: colors.notes, bottom: BOTTOM_INSET + 20 + TAB_BAR_HEIGHT }]}
+        style={[s.fab, cardShadow, { backgroundColor: colors.notes, bottom: layout.bottomInset + 20 }]}
         onPress={() => {
           setSelected(null);
           setEditorOpen(true);
@@ -6269,23 +6491,79 @@ function NotesScreen() {
   );
 }
 
-// ───────────── ROOT APP TABS ─────────────
-const TABS = [
-  { key: "home", label: "Home", accent: colors.habitGreen },
-  { key: "expenses", label: "Expenses", accent: colors.expense },
-  { key: "reports", label: "Reports", accent: colors.expense },
-  { key: "progress", label: "Progress", accent: colors.streakOrange },
-  { key: "tasks", label: "Tasks", accent: "#38BDF8" },
-  { key: "notes", label: "Notes", accent: colors.notes },
-  { key: "buy", label: "Buy", accent: "#4ADE80" },
-  { key: "health", label: "Health", accent: colors.periods },
-];
+// ───────────── ROOT APP TABS & CATEGORIES ─────────────
+function getAppTabs() {
+  return [
+    { key: "home", label: "Home", icon: "🏠", category: "habits", accent: colors.habitGreen },
+    { key: "progress", label: "Progress", icon: "🔥", category: "habits", accent: colors.streakOrange },
+    { key: "expenses", label: "Expenses", icon: "💵", category: "finance", accent: colors.expense },
+    { key: "reports", label: "Reports", icon: "📊", category: "finance", accent: colors.expense },
+    { key: "buy", label: "Buy", icon: "🛒", category: "finance", accent: "#4ADE80" },
+    { key: "tasks", label: "Tasks", icon: "✅", category: "planning", accent: "#38BDF8" },
+    { key: "notes", label: "Notes", icon: "📝", category: "planning", accent: colors.notes },
+    { key: "health", label: "Health", icon: "💖", category: "health", accent: colors.periods },
+  ];
+}
+
+function getAppCategories(userGender) {
+  const all = [
+    {
+      key: "habits",
+      label: "Habits & Growth",
+      shortLabel: "Habits",
+      accent: colors.habitGreen,
+      pastelBg: "#B7F0C8",
+      iconColor: "#14532D",
+      tabKeys: ["home", "progress"],
+    },
+    {
+      key: "finance",
+      label: "Finance & Shopping",
+      shortLabel: "Finance",
+      accent: colors.expense,
+      pastelBg: "#FCD8B4",
+      iconColor: "#3F230D",
+      tabKeys: ["expenses", "reports", "buy"],
+    },
+    {
+      key: "planning",
+      label: "Planning & Notes",
+      shortLabel: "Planning",
+      accent: colors.notes,
+      pastelBg: "#D4CEF8",
+      iconColor: "#26204D",
+      tabKeys: ["tasks", "notes"],
+    },
+    {
+      key: "health",
+      label: "Health & Wellness",
+      shortLabel: "Health",
+      accent: colors.periods,
+      pastelBg: "#FBC7D4",
+      iconColor: "#1F2421",
+      tabKeys: ["health"],
+    },
+  ];
+  return userGender === "male" ? all.filter((c) => c.key !== "health") : all;
+}
 
 // ───────────── LOGIN SCREEN ─────────────
 function LoginScreen({ onGoogleLogin, onDemoLogin, loading, authError }) {
+  const layout = useAppLayout();
   return (
     <View style={s.authScreen}>
-      <ScrollView contentContainerStyle={s.authScrollContent} showsVerticalScrollIndicator={false}>
+      <ScrollView
+        contentContainerStyle={[
+          s.authScrollContent,
+          {
+            paddingTop: layout.topInset + 20,
+            paddingBottom: layout.bottomInset + 28,
+            paddingHorizontal: layout.horizontalPadding,
+            maxWidth: layout.isTablet ? 560 : "100%",
+          },
+        ]}
+        showsVerticalScrollIndicator={false}
+      >
         <View style={s.authLogoBox}>
           <EditableImage
             imageKey="logo_winnie"
@@ -6359,10 +6637,22 @@ function LoginScreen({ onGoogleLogin, onDemoLogin, loading, authError }) {
 // ───────────── GENDER SELECTION SCREEN ─────────────
 function GenderSelectScreen({ userName, onSelectGender }) {
   const [selected, setSelected] = useState(null);
+  const layout = useAppLayout();
 
   return (
     <View style={s.authScreen}>
-      <ScrollView contentContainerStyle={s.authScrollContent} showsVerticalScrollIndicator={false}>
+      <ScrollView
+        contentContainerStyle={[
+          s.authScrollContent,
+          {
+            paddingTop: layout.topInset + 20,
+            paddingBottom: layout.bottomInset + 28,
+            paddingHorizontal: layout.horizontalPadding,
+            maxWidth: layout.isTablet ? 560 : "100%",
+          },
+        ]}
+        showsVerticalScrollIndicator={false}
+      >
         <View style={s.genderHeaderBox}>
           <Text style={s.genderGreeting}>Welcome, {userName || "Champ"}! 👋</Text>
           <Text style={s.genderSub}>
@@ -6438,10 +6728,18 @@ function GenderSelectScreen({ userName, onSelectGender }) {
 
 // ───────────── ROOT APP ─────────────
 export default function App() {
+  const layout = useResponsiveLayout();
   const [ready, setReady] = useState(false);
   const [authStep, setAuthStep] = useState("loading"); // "loading" | "login" | "gender" | "main"
   const [authData, setAuthData] = useState(null); // { token, user, gender, sheetId }
   const [tab, setTab] = useState("home");
+  const [radialMenuOpen, setRadialMenuOpen] = useState(false);
+  const [lastTabByCategory, setLastTabByCategory] = useState({
+    habits: "home",
+    finance: "expenses",
+    planning: "tasks",
+    health: "health",
+  });
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState(null);
@@ -6809,144 +7107,195 @@ export default function App() {
 
   if (authStep === "login") {
     return (
-      <GestureHandlerRootView style={{ flex: 1 }}>
-        <StatusBar barStyle={statusBarStyle} backgroundColor={colors.bg} />
-        <LoginScreen
-          onGoogleLogin={() => {
-            setAuthError(null);
-            if (GOOGLE_CONFIG.webClientId.includes("YOUR_WEB_CLIENT_ID")) {
-              setAuthError("Google OAuth Client ID is not configured yet. Add your Client ID to GOOGLE_CONFIG in App.js or use Demo Login.");
-              return;
-            }
-            if (Platform.OS === "web") {
-              if (!request?.url) {
-                setAuthError("Google sign-in is still starting. Wait a moment and try again.");
+      <GestureHandlerRootView style={{ flex: 1, backgroundColor: colors.bg }}>
+        <AppContext.Provider value={{ openProfile: () => {}, userProfile: null, layout }}>
+          <StatusBar barStyle={statusBarStyle} backgroundColor={colors.bg} />
+          <LoginScreen
+            onGoogleLogin={() => {
+              setAuthError(null);
+              if (GOOGLE_CONFIG.webClientId.includes("YOUR_WEB_CLIENT_ID")) {
+                setAuthError("Google OAuth Client ID is not configured yet. Add your Client ID to GOOGLE_CONFIG in App.js or use Demo Login.");
                 return;
               }
-              window.location.assign(request.url);
-              return;
-            }
-            setAuthLoading(true);
-            promptAsync();
-          }}
-          onDemoLogin={handleDemoLogin}
-          loading={authLoading}
-          authError={authError}
-        />
+              if (Platform.OS === "web") {
+                if (!request?.url) {
+                  setAuthError("Google sign-in is still starting. Wait a moment and try again.");
+                  return;
+                }
+                window.location.assign(request.url);
+                return;
+              }
+              setAuthLoading(true);
+              promptAsync();
+            }}
+            onDemoLogin={handleDemoLogin}
+            loading={authLoading}
+            authError={authError}
+          />
+        </AppContext.Provider>
       </GestureHandlerRootView>
     );
   }
 
   if (authStep === "gender") {
     return (
-      <GestureHandlerRootView style={{ flex: 1 }}>
-        <StatusBar barStyle={statusBarStyle} backgroundColor={colors.bg} />
-        <GenderSelectScreen
-          userName={authData?.user?.name || "Friend"}
-          onSelectGender={handleSelectGender}
-        />
+      <GestureHandlerRootView style={{ flex: 1, backgroundColor: colors.bg }}>
+        <AppContext.Provider value={{ openProfile: () => {}, userProfile: authData?.user, layout }}>
+          <StatusBar barStyle={statusBarStyle} backgroundColor={colors.bg} />
+          <GenderSelectScreen
+            userName={authData?.user?.name || "Friend"}
+            onSelectGender={handleSelectGender}
+          />
+        </AppContext.Provider>
       </GestureHandlerRootView>
     );
   }
 
   const userGender = authData?.gender || "female";
-  const currentTabs = TABS.filter((t) => {
+  const allTabs = getAppTabs();
+  const currentTabs = allTabs.filter((t) => {
     if (t.key === "health" && userGender === "male") return false;
     return true;
   });
+  const activeTabKey = userGender === "male" && tab === "health" ? "home" : tab;
+  const categories = getAppCategories(userGender);
+  const activeCategory =
+    categories.find((c) => c.tabKeys.includes(activeTabKey)) || categories[0];
+  const categoryTabs = currentTabs.filter((t) =>
+    activeCategory ? activeCategory.tabKeys.includes(t.key) : false
+  );
 
   const openProfile = () => setProfileModalOpen(true);
+  const openRadialMenu = () => setRadialMenuOpen(true);
+
+  const handleSelectTab = (nextTabKey) => {
+    setTab(nextTabKey);
+    const parentCat = categories.find((c) => c.tabKeys.includes(nextTabKey));
+    if (parentCat) {
+      setLastTabByCategory((prev) => ({ ...prev, [parentCat.key]: nextTabKey }));
+    }
+  };
+
+  const handleSelectCategory = (categoryKey) => {
+    const targetCat = categories.find((c) => c.key === categoryKey);
+    if (!targetCat) return;
+    const remembered = lastTabByCategory[categoryKey];
+    const nextTab =
+      remembered && targetCat.tabKeys.includes(remembered)
+        ? remembered
+        : targetCat.tabKeys[0];
+    setTab(nextTab);
+  };
 
   return (
-    <GestureHandlerRootView style={{ flex: 1 }}>
+    <GestureHandlerRootView style={{ flex: 1, backgroundColor: colors.bg }}>
       <AppContext.Provider
         value={{
           openProfile,
           userProfile: authData?.user,
+          openRadialMenu,
+          activeCategory,
+          categoryTabs,
+          activeTab: activeTabKey,
+          onSelectTab: handleSelectTab,
+          layout,
         }}
       >
         <ZoomContainer key={themeMode}>
-          <View style={Platform.OS === "web" ? { flex: 1, alignItems: "center", backgroundColor: colors.bg } : { flex: 1 }}>
-          <View style={[s.screen, Platform.OS === "web" && { maxWidth: 480, width: "100%" }]}>
-            <StatusBar barStyle={statusBarStyle} backgroundColor={colors.bg} />
-            {dbError ? (
-              <Text style={{ color: colors.negative, paddingHorizontal: 20, paddingTop: 8 }}>
-                {dbError}
-              </Text>
-            ) : null}
-            <View style={{ flex: 1 }} key={dataEpoch}>
-              {tab === "home" && <HomeScreen />}
-              {tab === "tasks" && <TasksScreen />}
-              {tab === "expenses" && <ExpensesScreen focusKey={tab} />}
-              {tab === "reports" && <ExpenseReportsScreen />}
-              {tab === "progress" && <ProgressScreen />}
-              {tab === "notes" && <NotesScreen />}
-              {tab === "buy" && <BuyScreen />}
-              {tab === "health" && userGender === "female" && <HealthScreen />}
-            </View>
+          <View
+            style={
+              Platform.OS === "web"
+                ? {
+                    flex: 1,
+                    width: "100%",
+                    height: layout.winHeight,
+                    alignItems: "center",
+                    backgroundColor: colors.bg,
+                  }
+                : { flex: 1, backgroundColor: colors.bg }
+            }
+          >
+            <View
+              style={[
+                s.screen,
+                Platform.OS === "web" && {
+                  width: layout.containerWidth,
+                  maxWidth: layout.containerWidth,
+                  flex: 1,
+                },
+              ]}
+            >
+              <StatusBar barStyle={statusBarStyle} backgroundColor={colors.bg} />
+              {dbError ? (
+                <Text style={{ color: colors.negative, paddingHorizontal: layout.horizontalPadding, paddingTop: 8 }}>
+                  {dbError}
+                </Text>
+              ) : null}
+              <View style={{ flex: 1 }} key={dataEpoch}>
+                {activeTabKey === "home" && <HomeScreen />}
+                {activeTabKey === "tasks" && <TasksScreen />}
+                {activeTabKey === "expenses" && <ExpensesScreen focusKey={activeTabKey} />}
+                {activeTabKey === "reports" && <ExpenseReportsScreen />}
+                {activeTabKey === "progress" && <ProgressScreen />}
+                {activeTabKey === "notes" && <NotesScreen />}
+                {activeTabKey === "buy" && <BuyScreen />}
+                {activeTabKey === "health" && userGender === "female" && <HealthScreen />}
+              </View>
 
-            {/* ── BOTTOM TAB BAR (WhatsApp-style) ── */}
-            <View style={s.bottomTabBar}>
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={s.bottomTabScrollContent}
-              >
-                {currentTabs.map((t) => {
-                  const isActive = tab === t.key;
-                  return (
-                    <Pressable
-                      key={t.key}
-                      onPress={() => setTab(t.key)}
-                      style={s.bottomTabItem}
-                      android_ripple={{ color: "rgba(255,255,255,0.08)", borderless: true }}
-                    >
-                      {APP_ICONS[t.key] ? (
-                        <Image
-                          source={APP_ICONS[t.key]}
-                          style={[s.bottomTabIcon, { opacity: isActive ? 1 : 0.35 }]}
-                        />
-                      ) : (
-                        <Text style={{ fontSize: 18, opacity: isActive ? 1 : 0.35 }}>•</Text>
-                      )}
-                      <Text
-                        style={[
-                          s.bottomTabLabel,
-                          { color: isActive ? t.accent : colors.textFaint, fontWeight: isActive ? "700" : "400" },
-                        ]}
-                        numberOfLines={1}
-                      >
-                        {t.label}
-                      </Text>
-                      {isActive && (
-                        <View style={[s.bottomTabActiveDot, { backgroundColor: t.accent }]} />
-                      )}
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-            </View>
+              {/* Bottom-left Floating Category Menu Trigger */}
+              {!radialMenuOpen && (
+                <Pressable
+                  onPress={openRadialMenu}
+                  style={({ pressed }) => [
+                    s.bottomLeftMenuBtn,
+                    cardShadow,
+                    {
+                      left: layout.horizontalPadding,
+                      bottom: layout.bottomInset + 38,
+                      borderColor: activeCategory?.accent || colors.streakOrange,
+                    },
+                    pressed && { transform: [{ scale: 0.94 }], opacity: 0.9 },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Open category menu"
+                >
+                  <Text style={s.bottomLeftMenuEmoji}>🧭</Text>
+                </Pressable>
+              )}
 
-            <ProfileModal
-              visible={profileModalOpen}
-              onClose={() => setProfileModalOpen(false)}
-              authData={authData}
-              onUpdateUser={handleUpdateUserProfile}
-              onSignOut={handleSignOut}
-              onSync={handleManualSync}
-              syncing={syncing}
-              syncNote={syncNote}
-              lastSyncAt={lastSyncAt}
-              themeMode={themeMode}
-              onToggleTheme={async (nextMode) => {
-                applyTheme(nextMode);
-                setThemeMode(nextMode);
-                try {
-                  await AsyncStorage.setItem(STORAGE_KEYS.THEME, nextMode);
-                } catch (_) {}
-              }}
-            />
-          </View>
+              <RadialCategoryMenu
+                visible={radialMenuOpen}
+                onClose={() => setRadialMenuOpen(false)}
+                categories={categories}
+                activeCategoryKey={activeCategory?.key}
+                onSelectCategory={handleSelectCategory}
+                viewportWidth={layout.winWidth}
+                viewportHeight={layout.winHeight}
+                containerWidth={layout.containerWidth}
+                containerLeft={layout.containerLeft}
+                themeColors={colors}
+              />
+
+              <ProfileModal
+                visible={profileModalOpen}
+                onClose={() => setProfileModalOpen(false)}
+                authData={authData}
+                onUpdateUser={handleUpdateUserProfile}
+                onSignOut={handleSignOut}
+                onSync={handleManualSync}
+                syncing={syncing}
+                syncNote={syncNote}
+                lastSyncAt={lastSyncAt}
+                themeMode={themeMode}
+                onToggleTheme={async (nextMode) => {
+                  applyTheme(nextMode);
+                  setThemeMode(nextMode);
+                  try {
+                    await AsyncStorage.setItem(STORAGE_KEYS.THEME, nextMode);
+                  } catch (_) {}
+                }}
+              />
+            </View>
           </View>
         </ZoomContainer>
       </AppContext.Provider>
@@ -6961,9 +7310,29 @@ function createAppStyles(colors) {
   headerContainer: {
     flexDirection: "row",
     alignItems: "center",
-    paddingTop: TOP_INSET + 12,
+    paddingTop: TOP_INSET + 10,
     paddingHorizontal: 20,
     paddingBottom: 12,
+  },
+  bottomLeftMenuBtn: {
+    position: "absolute",
+    width: 62,
+    height: 62,
+    borderRadius: 31,
+    backgroundColor: colors.surfaceRaised,
+    borderWidth: 2,
+    alignItems: "center",
+    justifyContent: "center",
+    zIndex: 20,
+  },
+  bottomLeftMenuEmoji: {
+    fontSize: 32,
+  },
+  headerCategorySub: {
+    color: colors.textMuted,
+    fontSize: 11,
+    fontWeight: "600",
+    marginTop: 1,
   },
   headerIcon: {
     width: 24,
@@ -7372,6 +7741,9 @@ function createAppStyles(colors) {
     padding: 20,
     borderTopWidth: 1,
     borderColor: colors.border,
+    width: "100%",
+    maxWidth: 720,
+    alignSelf: "center",
   },
   sheetCompact: {
     backgroundColor: colors.surfaceRaised,
@@ -7380,6 +7752,9 @@ function createAppStyles(colors) {
     padding: 20,
     borderTopWidth: 1,
     borderColor: colors.border,
+    width: "100%",
+    maxWidth: 720,
+    alignSelf: "center",
   },
   grabber: { width: 36, height: 4, borderRadius: 2, backgroundColor: colors.border, alignSelf: "center", marginBottom: 16 },
   modalHeaderTitle: { color: colors.text, fontSize: 18, fontWeight: "800", marginBottom: 14 },
@@ -7669,7 +8044,6 @@ function createAppStyles(colors) {
     paddingBottom: BOTTOM_INSET + 32,
     alignItems: "center",
     width: "100%",
-    maxWidth: 480,
   },
   authLogoBox: {
     width: 90,
@@ -7866,47 +8240,6 @@ function createAppStyles(colors) {
     justifyContent: "center",
   },
 
-  // ── Bottom Tab Bar ──
-  bottomTabBar: {
-    position: "absolute",
-    bottom: 0,
-    left: 0,
-    right: 0,
-    height: TAB_BAR_HEIGHT,
-    flexDirection: "row",
-    backgroundColor: colors.surface,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-    paddingBottom: Platform.OS === "ios" ? 18 : 8,
-    paddingTop: 8,
-    ...cardShadow,
-  },
-  bottomTabItem: {
-    minWidth: 92,
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 4,
-    position: "relative",
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-  },
-  bottomTabIcon: {
-    width: 36,
-    height: 36,
-    resizeMode: "contain",
-  },
-  bottomTabLabel: {
-    fontSize: 13,
-    letterSpacing: 0.2,
-  },
-  bottomTabActiveDot: {
-    position: "absolute",
-    top: 0,
-    width: 24,
-    height: 2,
-    borderRadius: 1,
-  },
-
   // ── Reports Loading ──
   reportLoadingContainer: {
     alignItems: "center",
@@ -7965,15 +8298,6 @@ function createAppStyles(colors) {
     color: colors.streakOrange,
     fontSize: 16,
     fontWeight: "900",
-  },
-
-  // ── Bottom Tab Bar Scroll Content ──
-  bottomTabScrollContent: {
-    flexGrow: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-around",
-    paddingHorizontal: 6,
   },
 
   // ── Profile Modal ──
