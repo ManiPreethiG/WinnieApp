@@ -13,7 +13,7 @@
 //   - 🔍 UNIVERSAL ZOOM: Pinch to zoom anywhere, double-tap to reset.
 // ─────────────────────────────────────────────────────────────
 
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import {
   View,
   Text,
@@ -642,14 +642,23 @@ async function connectAndLoadAccount({ token, user, isDemo = false }) {
   ]);
   const cachedSheetId = scopedSheetId || legacySheetId || null;
 
+  const setupKey = cachedSheetId ? `@winnie_sheet_ready_v1:${email}:${cachedSheetId}` : null;
+  const setupDone = setupKey ? Boolean(await AsyncStorage.getItem(setupKey).catch(() => null)) : false;
+
   const sheetId = await sheetsStore.findOrCreateSpreadsheet({
     token: freshToken,
     email,
     cachedSheetId,
+    skipSetupIfValid: setupDone,
   });
 
-  await AsyncStorage.setItem(sheetIdStorageKey(email), sheetId);
-  await AsyncStorage.removeItem(STORAGE_KEYS.SHEET_ID).catch(() => {});
+  if (sheetId !== cachedSheetId) {
+    await AsyncStorage.setItem(sheetIdStorageKey(email), sheetId);
+  }
+  await AsyncStorage.setItem(`@winnie_sheet_ready_v1:${email}:${sheetId}`, "1").catch(() => {});
+  if (legacySheetId) {
+    await AsyncStorage.removeItem(STORAGE_KEYS.SHEET_ID).catch(() => {});
+  }
 
   sheetsStore.configureSession({
     token: freshToken,
@@ -684,7 +693,8 @@ async function connectAndLoadAccount({ token, user, isDemo = false }) {
     await sheetsStore.refreshAll({ force: true });
   }
 
-  await sheetsStore.seedDefaultsIfEmpty();
+  // Only hits the network if rituals or tags are genuinely empty.
+  await sheetsStore.seedDefaultsIfEmpty({ useCache: true });
 
   const remoteProfile = sheetsStore.getProfile();
   const lastSyncAt = Date.now();
@@ -907,18 +917,6 @@ async function addTask({ title, description = "", dueDate = todayISO(), dueTime 
   if (await notificationsAreEnabled()) {
     requestNotificationPermission().catch(() => {});
   }
-  let googleEventId = null;
-  if (activeToken && activeToken !== "demo-token") {
-    googleEventId = await syncTaskToGoogleCalendar(activeToken, {
-      title,
-      description,
-      due_date: dueDate,
-      due_time: dueTime,
-      priority,
-      category,
-      repeat,
-    });
-  }
   const id = await sheetsStore.addTask({
     title,
     description,
@@ -927,16 +925,12 @@ async function addTask({ title, description = "", dueDate = todayISO(), dueTime 
     priority,
     category,
     repeat,
-    googleEventId,
+    googleEventId: null,
   });
   checkTaskReminders().catch(() => {});
-  return id;
-}
-
-async function updateTask(id, { title, description, dueDate, dueTime, priority, category, repeat, googleEventId }) {
-  let newGoogleId = googleEventId;
+  // Sync to Google Calendar in background so saving the task never waits on Calendar API.
   if (activeToken && activeToken !== "demo-token") {
-    newGoogleId = await syncTaskToGoogleCalendar(activeToken, {
+    syncTaskToGoogleCalendar(activeToken, {
       title,
       description,
       due_date: dueDate,
@@ -944,9 +938,20 @@ async function updateTask(id, { title, description, dueDate, dueTime, priority, 
       priority,
       category,
       repeat,
-      google_event_id: googleEventId,
-    });
+    })
+      .then((googleEventId) => {
+        if (googleEventId) {
+          sheetsStore
+            .updateTask(id, { title, description, dueDate, dueTime, priority, category, repeat, googleEventId })
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
   }
+  return id;
+}
+
+async function updateTask(id, { title, description, dueDate, dueTime, priority, category, repeat, googleEventId }) {
   await sheetsStore.updateTask(id, {
     title,
     description,
@@ -955,9 +960,29 @@ async function updateTask(id, { title, description, dueDate, dueTime, priority, 
     priority,
     category,
     repeat,
-    googleEventId: newGoogleId || googleEventId,
+    googleEventId: googleEventId || null,
   });
   checkTaskReminders().catch(() => {});
+  if (activeToken && activeToken !== "demo-token") {
+    syncTaskToGoogleCalendar(activeToken, {
+      title,
+      description,
+      due_date: dueDate,
+      due_time: dueTime,
+      priority,
+      category,
+      repeat,
+      google_event_id: googleEventId,
+    })
+      .then((newGoogleId) => {
+        if (newGoogleId && newGoogleId !== googleEventId) {
+          sheetsStore
+            .updateTask(id, { title, description, dueDate, dueTime, priority, category, repeat, googleEventId: newGoogleId })
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }
 }
 
 async function toggleTask(id) {
@@ -1276,7 +1301,6 @@ function ScreenHeader({ title, iconKey, onProfilePress, userProfile }) {
   const handleProfilePress = onProfilePress || ctx.openProfile;
   const profile = userProfile || ctx.userProfile;
   const {
-    openRadialMenu,
     activeCategory,
     categoryTabs = [],
     activeTab,
@@ -2100,7 +2124,7 @@ function HomeScreen({ onRitualTapped }) {
   const layout = useAppLayout();
   const todayStr = todayISO();
   const [selectedDate, setSelectedDate] = useState(todayISO());
-  const weekDays = getWeekDaysForDate(selectedDate);
+  const weekDays = useMemo(() => getWeekDaysForDate(selectedDate), [selectedDate]);
   const [rituals, setRituals] = useState([]);
   const [logsMap, setLogsMap] = useState({});
   const [dayTotals, setDayTotals] = useState({ income: 0, expense: 0 });
@@ -3846,17 +3870,21 @@ function ExpenseReportsScreen() {
         const entryType = isGet ? "income" : "expense";
         const catName = isGet ? "Received" : "Paid";
         const tag = await getOrCreateTag(entryType, item.linked_expense_id ? "Split Repayment" : catName).catch(() => null);
-        await addExpense({
-          date: todayISO(),
-          type: entryType,
-          categoryId: tag?.id ?? null,
-          title: isGet ? `Received from ${item.person}` : `Paid to ${item.person}`,
-          amount: Number(item.amount) || 0,
-          note: item.note || (item.linked_expense_id ? "Split reimbursement" : "From Give & Get"),
-          excludeFromReports: !settleShowInReports,
-        });
+        await Promise.all([
+          addExpense({
+            date: todayISO(),
+            type: entryType,
+            categoryId: tag?.id ?? null,
+            title: isGet ? `Received from ${item.person}` : `Paid to ${item.person}`,
+            amount: Number(item.amount) || 0,
+            note: item.note || (item.linked_expense_id ? "Split reimbursement" : "From Give & Get"),
+            excludeFromReports: !settleShowInReports,
+          }),
+          toggleSettlement(item.id),
+        ]);
+      } else {
+        await toggleSettlement(item.id);
       }
-      await toggleSettlement(item.id);
       setSettleModalItem(null);
       setSettleShowInReports(false);
       await load();
