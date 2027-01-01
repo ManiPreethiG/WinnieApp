@@ -483,8 +483,67 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
   let lastLoadedAt = null;
   let tabSheetIds = {};
   let data = emptyTables();
-  let writeChain = Promise.resolve();
+  let rowEntries = {}; // tableName -> Array<{ rowNumber, data }>
+  let rowEntriesFresh = {}; // tableName -> boolean
+  const writeChains = new Map();
   let refreshPromise = null;
+  let lastGeneratedId = 0;
+
+  function generateUniqueId(tableName) {
+    const existingMax = maxId(data[tableName] || []);
+    // Offset from 2023-11-14 keeps IDs <= 14 digits (exact in Sheets & JS) with 1000x/ms shard entropy.
+    const msSinceEpoch = Math.max(1, Date.now() - 1700000000000);
+    const sharded = msSinceEpoch * 1000 + Math.floor(Math.random() * 1000);
+    const next = Math.max(sharded, existingMax + 1, lastGeneratedId + 1);
+    lastGeneratedId = next;
+    return next;
+  }
+
+  function setTableCache(tableName, entries, isFresh = true) {
+    rowEntries[tableName] = entries;
+    rowEntriesFresh[tableName] = isFresh;
+    data[tableName] = entries.map((e) => e.data);
+  }
+
+  function parseUpdatedStartRow(updatedRange) {
+    if (!updatedRange || typeof updatedRange !== "string") return null;
+    const parts = updatedRange.split("!");
+    const cellPart = parts[1] || parts[0];
+    const m = cellPart.match(/[A-Z]+(\d+)/);
+    return m ? Number(m[1]) : null;
+  }
+
+  function recordAppendedRows(tableName, rows, updatedRange) {
+    const startRow = parseUpdatedStartRow(updatedRange);
+    const currentEntries = rowEntries[tableName] || [];
+    if (startRow && rowEntriesFresh[tableName]) {
+      const appended = rows.map((rowData, i) => ({
+        rowNumber: startRow + i,
+        data: rowData,
+      }));
+      setTableCache(tableName, [...currentEntries, ...appended], true);
+    } else {
+      // Still update data immediately; rowNumbers will refresh on next update/delete.
+      data[tableName] = [...(data[tableName] || []), ...rows];
+      rowEntriesFresh[tableName] = false;
+    }
+  }
+
+  function recordDeletedRows(tableName, deletedRowNumbers) {
+    const delSet = new Set(deletedRowNumbers);
+    const sortedAsc = Array.from(delSet).sort((a, b) => a - b);
+    const currentEntries = rowEntries[tableName] || [];
+    const nextEntries = currentEntries
+      .filter((e) => !delSet.has(e.rowNumber))
+      .map((e) => {
+        let shift = 0;
+        for (const dr of sortedAsc) {
+          if (dr < e.rowNumber) shift++;
+        }
+        return shift > 0 ? { rowNumber: e.rowNumber - shift, data: e.data } : e;
+      });
+    setTableCache(tableName, nextEntries, Boolean(rowEntriesFresh[tableName]));
+  }
 
   function getFetch() {
     if (fetchFn) return fetchFn;
@@ -499,33 +558,49 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
   }
 
-  function enqueueWrite(work) {
-    const next = writeChain.then(work, work);
-    writeChain = next.catch(() => {});
+  function enqueueWrite(work, queueKey = "global") {
+    const prev = writeChains.get(queueKey) || Promise.resolve();
+    const next = prev.then(work, work);
+    writeChains.set(
+      queueKey,
+      next.catch(() => {})
+    );
     return next;
   }
 
-  async function apiRequest(url, options = {}, { allowRetryAuth = true, overrideToken = null } = {}) {
+  async function apiRequest(url, options = {}, { allowRetryAuth = true, overrideToken = null, timeoutMs = 15000 } = {}) {
     const doFetch = getFetch();
     const bearer = overrideToken || token;
     if (!bearer) {
       throw new SheetsError("UNAUTHENTICATED", "Please sign in with Google to continue.");
     }
 
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
     let res;
     try {
       res = await doFetch(url, {
         ...options,
+        ...(controller ? { signal: controller.signal } : {}),
         headers: {
           ...(options.headers || {}),
           Authorization: `Bearer ${bearer}`,
         },
       });
     } catch (err) {
+      if (err?.name === "AbortError") {
+        throw new SheetsError(
+          "NETWORK",
+          "Google Sheets took too long to respond. Please check your internet and try again."
+        );
+      }
       throw new SheetsError(
         "NETWORK",
         "No internet connection. Couldn't reach Google Sheets — nothing was saved."
       );
+    } finally {
+      if (timer) clearTimeout(timer);
     }
 
     if (res.status === 401 && allowRetryAuth && onRefreshToken && !overrideToken && !isDemo) {
@@ -554,6 +629,8 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     const switchingAccount = ownerEmail && normalized && ownerEmail !== normalized;
     if (switchingAccount || isDemo !== nextDemo) {
       data = emptyTables();
+      rowEntries = {};
+      rowEntriesFresh = {};
       tabSheetIds = {};
       loaded = false;
       lastLoadedAt = null;
@@ -576,7 +653,9 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     lastLoadedAt = null;
     tabSheetIds = {};
     data = emptyTables();
-    writeChain = Promise.resolve();
+    rowEntries = {};
+    rowEntriesFresh = {};
+    writeChains.clear();
     refreshPromise = null;
   }
 
@@ -860,7 +939,12 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
 
   async function fetchRawTables(tableNames) {
     requireSession();
-    const query = tableNames.map((t) => `ranges=${encodeURIComponent(`${t}!A1:Z`)}`).join("&");
+    const query = tableNames
+      .map((t) => {
+        const lastCol = columnLetter(TABLE_COLUMNS[t].length);
+        return `ranges=${encodeURIComponent(`${t}!A1:${lastCol}`)}`;
+      })
+      .join("&");
     const res = await apiRequest(
       `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values:batchGet?${query}&valueRenderOption=FORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
     );
@@ -870,6 +954,54 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
       out[name] = valuesToRows(name, ranges[i]?.values || []);
     });
     return out;
+  }
+
+  async function resolveRowById(tableName, targetId) {
+    const idNum = Number(targetId);
+    if (rowEntriesFresh[tableName] && Array.isArray(rowEntries[tableName])) {
+      const cached = rowEntries[tableName].find((e) => Number(e.data.id) === idNum);
+      if (cached) {
+        // Lightweight 1-cell check ensures no row shift occurred from another device.
+        try {
+          const check = await apiRequest(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${encodeURIComponent(`${tableName}!A${cached.rowNumber}:A${cached.rowNumber}`)}?valueRenderOption=FORMATTED_VALUE`
+          );
+          const cellVal = check?.values?.[0]?.[0];
+          if (Number(cellVal) === idNum) {
+            return cached;
+          }
+        } catch (err) {
+          if (err.code === "AUTH_EXPIRED" || err.code === "PERMISSION_DENIED" || err.code === "NETWORK") {
+            throw err;
+          }
+        }
+      }
+    }
+    const raw = await fetchRawTables([tableName]);
+    setTableCache(tableName, raw[tableName], true);
+    return raw[tableName].find((e) => Number(e.data.id) === idNum) || null;
+  }
+
+  async function resolveRowByDate(tableName, dateStr) {
+    if (rowEntriesFresh[tableName] && Array.isArray(rowEntries[tableName])) {
+      const cached = rowEntries[tableName].find((e) => e.data.date === dateStr);
+      if (cached) {
+        try {
+          const check = await apiRequest(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${encodeURIComponent(`${tableName}!A${cached.rowNumber}:A${cached.rowNumber}`)}?valueRenderOption=FORMATTED_VALUE`
+          );
+          const cellVal = String(check?.values?.[0]?.[0] || "");
+          if (cellVal === dateStr) return cached;
+        } catch (err) {
+          if (err.code === "AUTH_EXPIRED" || err.code === "PERMISSION_DENIED" || err.code === "NETWORK") {
+            throw err;
+          }
+        }
+      }
+    }
+    const raw = await fetchRawTables([tableName]);
+    setTableCache(tableName, raw[tableName], true);
+    return raw[tableName].find((e) => e.data.date === dateStr) || null;
   }
 
   function assertProfileOwnerMatch(profileEntries) {
@@ -884,7 +1016,7 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
   }
 
   function applyRawTable(tableName, entries) {
-    data[tableName] = entries.map((e) => e.data);
+    setTableCache(tableName, entries, true);
   }
 
   async function refreshTables(tableNames) {
@@ -935,9 +1067,9 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
   }
 
   async function appendRows(tableName, rows) {
-    if (!rows.length) return;
+    if (!rows.length) return null;
     const values = rows.map((r) => rowToValues(tableName, r));
-    await apiRequest(
+    const res = await apiRequest(
       `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${encodeURIComponent(`${tableName}!A1`)}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
       {
         method: "POST",
@@ -948,6 +1080,7 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
         }),
       }
     );
+    return res?.updates?.updatedRange || null;
   }
 
   async function updateRowAt(tableName, rowNumber, rowObj) {
@@ -1385,15 +1518,13 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["rituals"]);
-      const rows = raw.rituals.map((e) => e.data);
-      const id = maxId(rows) + 1;
-      const sort_order = rows.reduce((m, r) => Math.max(m, r.sort_order), 0) + 1;
+      const id = generateUniqueId("rituals");
+      const sort_order = data.rituals.reduce((m, r) => Math.max(m, r.sort_order), 0) + 1;
       const row = { id, name: cleanName, emoji: cleanEmoji, sort_order };
-      await appendRows("rituals", [row]);
-      data.rituals = [...rows, row];
+      const range = await appendRows("rituals", [row]);
+      recordAppendedRows("rituals", [row], range);
       return id;
-    });
+    }, "rituals");
   }
 
   async function updateRitual(id, name, emoji) {
@@ -1405,16 +1536,18 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["rituals"]);
-      const target = raw.rituals.find((e) => e.data.id === Number(id));
+      const target = await resolveRowById("rituals", id);
       if (!target) {
-        applyRawTable("rituals", raw.rituals);
         throw new SheetsError("NOT_FOUND", "This ritual no longer exists in Google Sheets. Please refresh.");
       }
       const next = { ...target.data, name: cleanName, emoji: cleanEmoji };
       await updateRowAt("rituals", target.rowNumber, next);
-      data.rituals = raw.rituals.map((e) => (e.data.id === Number(id) ? next : e.data));
-    });
+      setTableCache(
+        "rituals",
+        (rowEntries.rituals || []).map((e) => (e.data.id === Number(id) ? { rowNumber: e.rowNumber, data: next } : e)),
+        Boolean(rowEntriesFresh.rituals)
+      );
+    }, "rituals");
   }
 
   async function deleteRitual(id) {
@@ -1500,49 +1633,72 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
 
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["rituals", "ritual_logs", "daily_checkins"]);
-      const existing = raw.ritual_logs.find((e) => e.data.date === date && e.data.ritual_id === rid);
+      if (!rowEntriesFresh.ritual_logs) {
+        const raw = await fetchRawTables(["ritual_logs"]);
+        applyRawTable("ritual_logs", raw.ritual_logs);
+      }
+      const existing = (rowEntries.ritual_logs || []).find(
+        (e) => e.data.date === date && e.data.ritual_id === rid
+      );
       let isCompleted = false;
-      let nextLogs = raw.ritual_logs.map((e) => e.data);
 
       if (existing) {
         if (existing.data.completed) {
           await deleteRowsAt("ritual_logs", [existing.rowNumber]);
-          nextLogs = raw.ritual_logs.filter((e) => e.rowNumber !== existing.rowNumber).map((e) => e.data);
+          recordDeletedRows("ritual_logs", [existing.rowNumber]);
           isCompleted = false;
         } else {
           const updated = { ...existing.data, completed: 1 };
           await updateRowAt("ritual_logs", existing.rowNumber, updated);
-          nextLogs = raw.ritual_logs.map((e) => (e.rowNumber === existing.rowNumber ? updated : e.data));
+          setTableCache(
+            "ritual_logs",
+            (rowEntries.ritual_logs || []).map((e) =>
+              e.rowNumber === existing.rowNumber ? { rowNumber: e.rowNumber, data: updated } : e
+            ),
+            true
+          );
           isCompleted = true;
         }
       } else {
         const inserted = { date, ritual_id: rid, completed: 1 };
-        await appendRows("ritual_logs", [inserted]);
-        nextLogs = [...nextLogs, inserted];
+        const range = await appendRows("ritual_logs", [inserted]);
+        recordAppendedRows("ritual_logs", [inserted], range);
         isCompleted = true;
       }
 
-      const ritual = raw.rituals.find((e) => e.data.id === rid)?.data;
-      let nextCheckins = raw.daily_checkins.map((e) => e.data);
+      const ritual = data.rituals.find((r) => r.id === rid);
       if (ritual && ritual.name.toLowerCase().includes("study")) {
-        const cEntry = raw.daily_checkins.find((e) => e.data.date === date);
-        if (cEntry) {
-          const updatedCheckin = { ...cEntry.data, studied: isCompleted ? 1 : 0 };
-          await updateRowAt("daily_checkins", cEntry.rowNumber, updatedCheckin);
-          nextCheckins = raw.daily_checkins.map((e) => (e.rowNumber === cEntry.rowNumber ? updatedCheckin : e.data));
+        // Keep daily_checkins synced in the background so tapping Study feels instant.
+        enqueueWrite(async () => {
+          const cEntry = await resolveRowByDate("daily_checkins", date);
+          if (cEntry) {
+            const updatedCheckin = { ...cEntry.data, studied: isCompleted ? 1 : 0 };
+            await updateRowAt("daily_checkins", cEntry.rowNumber, updatedCheckin);
+            setTableCache(
+              "daily_checkins",
+              (rowEntries.daily_checkins || []).map((e) =>
+                e.rowNumber === cEntry.rowNumber ? { rowNumber: e.rowNumber, data: updatedCheckin } : e
+              ),
+              Boolean(rowEntriesFresh.daily_checkins)
+            );
+          } else {
+            const insertedCheckin = { date, studied: isCompleted ? 1 : 0, ate_healthy: 0 };
+            const cRange = await appendRows("daily_checkins", [insertedCheckin]);
+            recordAppendedRows("daily_checkins", [insertedCheckin], cRange);
+          }
+        }, "daily_checkins").catch(() => {});
+        const localIdx = data.daily_checkins.findIndex((c) => c.date === date);
+        if (localIdx >= 0) {
+          data.daily_checkins = data.daily_checkins.map((c) =>
+            c.date === date ? { ...c, studied: isCompleted ? 1 : 0 } : c
+          );
         } else {
-          const insertedCheckin = { date, studied: isCompleted ? 1 : 0, ate_healthy: 0 };
-          await appendRows("daily_checkins", [insertedCheckin]);
-          nextCheckins = [...nextCheckins, insertedCheckin];
+          data.daily_checkins = [...data.daily_checkins, { date, studied: isCompleted ? 1 : 0, ate_healthy: 0 }];
         }
       }
 
-      applyRawTable("rituals", raw.rituals);
-      data.ritual_logs = nextLogs;
-      data.daily_checkins = nextCheckins;
       return isCompleted;
-    });
+    }, "ritual_logs");
   }
 
   async function toggleStudyDay(dateStr) {
@@ -1687,19 +1843,11 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
 
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["tags"]);
-      const remoteExisting = raw.tags.find(
-        (e) => e.data.kind === kind && e.data.name.toLowerCase() === trimmed.toLowerCase()
-      );
-      if (remoteExisting) {
-        applyRawTable("tags", raw.tags);
-        return remoteExisting.data;
-      }
-      const tag = { id: maxId(raw.tags) + 1, kind, name: trimmed, usage_count: 0 };
-      await appendRows("tags", [tag]);
-      data.tags = [...raw.tags.map((e) => e.data), tag];
+      const tag = { id: generateUniqueId("tags"), kind, name: trimmed, usage_count: 0 };
+      const range = await appendRows("tags", [tag]);
+      recordAppendedRows("tags", [tag], range);
       return tag;
-    });
+    }, "tags");
   }
 
   async function bumpTagUsage(tagId) {
@@ -1711,16 +1859,16 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["tags"]);
-      const target = raw.tags.find((e) => e.data.id === id);
-      if (!target) {
-        applyRawTable("tags", raw.tags);
-        return;
-      }
+      const target = await resolveRowById("tags", id);
+      if (!target) return;
       const updated = { ...target.data, usage_count: target.data.usage_count + 1 };
       await updateRowAt("tags", target.rowNumber, updated);
-      data.tags = raw.tags.map((e) => (e.data.id === id ? updated : e.data));
-    });
+      setTableCache(
+        "tags",
+        (rowEntries.tags || []).map((e) => (e.data.id === id ? { rowNumber: e.rowNumber, data: updated } : e)),
+        Boolean(rowEntriesFresh.tags)
+      );
+    }, "tags");
   }
 
   // ───────────── LEARNING NOTES ─────────────
@@ -1744,24 +1892,28 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
 
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["learning_notes"]);
       if (id) {
-        const target = raw.learning_notes.find((e) => e.data.id === Number(id));
+        const target = await resolveRowById("learning_notes", id);
         if (!target) {
-          applyRawTable("learning_notes", raw.learning_notes);
           throw new SheetsError("NOT_FOUND", "This learning note no longer exists in Google Sheets. Please refresh.");
         }
         const updated = { ...target.data, body, updated_at: ts };
         await updateRowAt("learning_notes", target.rowNumber, updated);
-        data.learning_notes = raw.learning_notes.map((e) => (e.data.id === Number(id) ? updated : e.data));
+        setTableCache(
+          "learning_notes",
+          (rowEntries.learning_notes || []).map((e) =>
+            e.data.id === Number(id) ? { rowNumber: e.rowNumber, data: updated } : e
+          ),
+          Boolean(rowEntriesFresh.learning_notes)
+        );
         return Number(id);
       }
-      const nextId = maxId(raw.learning_notes) + 1;
+      const nextId = generateUniqueId("learning_notes");
       const inserted = { id: nextId, date, body, created_at: ts, updated_at: ts };
-      await appendRows("learning_notes", [inserted]);
-      data.learning_notes = [...raw.learning_notes.map((e) => e.data), inserted];
+      const range = await appendRows("learning_notes", [inserted]);
+      recordAppendedRows("learning_notes", [inserted], range);
       return nextId;
-    });
+    }, "learning_notes");
   }
 
   async function deleteLearningEntry(id) {
@@ -1772,11 +1924,11 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["learning_notes"]);
-      const rows = raw.learning_notes.filter((e) => e.data.id === targetId).map((e) => e.rowNumber);
-      if (rows.length) await deleteRowsAt("learning_notes", rows);
-      data.learning_notes = raw.learning_notes.filter((e) => e.data.id !== targetId).map((e) => e.data);
-    });
+      const target = await resolveRowById("learning_notes", targetId);
+      if (!target) return;
+      await deleteRowsAt("learning_notes", [target.rowNumber]);
+      recordDeletedRows("learning_notes", [target.rowNumber]);
+    }, "learning_notes");
   }
 
   // ───────────── BUY ITEMS ─────────────
@@ -1797,15 +1949,13 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["buy_items"]);
-      const rows = raw.buy_items.map((e) => e.data);
-      const id = maxId(rows) + 1;
-      const sort_order = rows.reduce((m, b) => Math.max(m, b.sort_order), 0) + 1;
+      const id = generateUniqueId("buy_items");
+      const sort_order = data.buy_items.reduce((m, b) => Math.max(m, b.sort_order), 0) + 1;
       const inserted = { id, title: cleanTitle, completed: 0, price_min: min, price_max: max, sort_order, created_at: ts };
-      await appendRows("buy_items", [inserted]);
-      data.buy_items = [...rows, inserted];
+      const range = await appendRows("buy_items", [inserted]);
+      recordAppendedRows("buy_items", [inserted], range);
       return id;
-    });
+    }, "buy_items");
   }
 
   async function updateBuyItem(id, title, priceMin = 0, priceMax = 0) {
@@ -1892,16 +2042,18 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["buy_items"]);
-      const target = raw.buy_items.find((e) => e.data.id === targetId);
+      const target = await resolveRowById("buy_items", targetId);
       if (!target) {
-        applyRawTable("buy_items", raw.buy_items);
         throw new SheetsError("NOT_FOUND", "This buy item no longer exists in Google Sheets. Please refresh.");
       }
       const updated = { ...target.data, completed: target.data.completed ? 0 : 1 };
       await updateRowAt("buy_items", target.rowNumber, updated);
-      data.buy_items = raw.buy_items.map((e) => (e.data.id === targetId ? updated : e.data));
-    });
+      setTableCache(
+        "buy_items",
+        (rowEntries.buy_items || []).map((e) => (e.data.id === targetId ? { rowNumber: e.rowNumber, data: updated } : e)),
+        Boolean(rowEntriesFresh.buy_items)
+      );
+    }, "buy_items");
   }
 
   async function deleteBuyItem(id) {
@@ -1912,11 +2064,11 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["buy_items"]);
-      const rows = raw.buy_items.filter((e) => e.data.id === targetId).map((e) => e.rowNumber);
-      if (rows.length) await deleteRowsAt("buy_items", rows);
-      data.buy_items = raw.buy_items.filter((e) => e.data.id !== targetId).map((e) => e.data);
-    });
+      const target = await resolveRowById("buy_items", targetId);
+      if (!target) return;
+      await deleteRowsAt("buy_items", [target.rowNumber]);
+      recordDeletedRows("buy_items", [target.rowNumber]);
+    }, "buy_items");
   }
 
   // ───────────── TASKS ─────────────
@@ -1954,13 +2106,12 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["tasks"]);
-      const id = maxId(raw.tasks) + 1;
+      const id = generateUniqueId("tasks");
       const inserted = { id, ...rowBase };
-      await appendRows("tasks", [inserted]);
-      data.tasks = [...raw.tasks.map((e) => e.data), inserted];
+      const range = await appendRows("tasks", [inserted]);
+      recordAppendedRows("tasks", [inserted], range);
       return id;
-    });
+    }, "tasks");
   }
 
   async function updateTask(
@@ -2025,10 +2176,8 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["tasks"]);
-      const target = raw.tasks.find((e) => e.data.id === targetId);
+      const target = await resolveRowById("tasks", targetId);
       if (!target) {
-        applyRawTable("tasks", raw.tasks);
         throw new SheetsError("NOT_FOUND", "This task no longer exists in Google Sheets. Please refresh.");
       }
       const t = target.data;
@@ -2037,8 +2186,12 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
           ? { ...t, due_date: addDays(t.due_date >= todayISO() ? t.due_date : todayISO(), 1), completed: 0 }
           : { ...t, completed: t.completed ? 0 : 1 };
       await updateRowAt("tasks", target.rowNumber, updated);
-      data.tasks = raw.tasks.map((e) => (e.data.id === targetId ? updated : e.data));
-    });
+      setTableCache(
+        "tasks",
+        (rowEntries.tasks || []).map((e) => (e.data.id === targetId ? { rowNumber: e.rowNumber, data: updated } : e)),
+        Boolean(rowEntriesFresh.tasks)
+      );
+    }, "tasks");
   }
 
   async function deleteTask(id) {
@@ -2049,11 +2202,11 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["tasks"]);
-      const rows = raw.tasks.filter((e) => e.data.id === targetId).map((e) => e.rowNumber);
-      if (rows.length) await deleteRowsAt("tasks", rows);
-      data.tasks = raw.tasks.filter((e) => e.data.id !== targetId).map((e) => e.data);
-    });
+      const target = await resolveRowById("tasks", targetId);
+      if (!target) return;
+      await deleteRowsAt("tasks", [target.rowNumber]);
+      recordDeletedRows("tasks", [target.rowNumber]);
+    }, "tasks");
   }
 
   // ───────────── SETTLEMENTS ─────────────
@@ -2079,13 +2232,12 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["settlements"]);
-      const id = maxId(raw.settlements) + 1;
+      const id = generateUniqueId("settlements");
       const inserted = { id, ...rowBase };
-      await appendRows("settlements", [inserted]);
-      data.settlements = [...raw.settlements.map((e) => e.data), inserted];
+      const range = await appendRows("settlements", [inserted]);
+      recordAppendedRows("settlements", [inserted], range);
       return id;
-    });
+    }, "settlements");
   }
 
   async function toggleSettlement(id) {
@@ -2098,16 +2250,20 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["settlements"]);
-      const target = raw.settlements.find((e) => e.data.id === targetId);
+      const target = await resolveRowById("settlements", targetId);
       if (!target) {
-        applyRawTable("settlements", raw.settlements);
         throw new SheetsError("NOT_FOUND", "This settlement no longer exists in Google Sheets. Please refresh.");
       }
       const updated = { ...target.data, settled: target.data.settled ? 0 : 1 };
       await updateRowAt("settlements", target.rowNumber, updated);
-      data.settlements = raw.settlements.map((e) => (e.data.id === targetId ? updated : e.data));
-    });
+      setTableCache(
+        "settlements",
+        (rowEntries.settlements || []).map((e) =>
+          e.data.id === targetId ? { rowNumber: e.rowNumber, data: updated } : e
+        ),
+        Boolean(rowEntriesFresh.settlements)
+      );
+    }, "settlements");
   }
 
   async function deleteSettlement(id) {
@@ -2118,11 +2274,11 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["settlements"]);
-      const rows = raw.settlements.filter((e) => e.data.id === targetId).map((e) => e.rowNumber);
-      if (rows.length) await deleteRowsAt("settlements", rows);
-      data.settlements = raw.settlements.filter((e) => e.data.id !== targetId).map((e) => e.data);
-    });
+      const target = await resolveRowById("settlements", targetId);
+      if (!target) return;
+      await deleteRowsAt("settlements", [target.rowNumber]);
+      recordDeletedRows("settlements", [target.rowNumber]);
+    }, "settlements");
   }
 
   // ───────────── NOTES ─────────────
@@ -2145,24 +2301,28 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["notes"]);
       if (note.id) {
-        const target = raw.notes.find((e) => e.data.id === Number(note.id));
+        const target = await resolveRowById("notes", note.id);
         if (!target) {
-          applyRawTable("notes", raw.notes);
           throw new SheetsError("NOT_FOUND", "This note no longer exists in Google Sheets. Please refresh.");
         }
         const updated = { ...target.data, title: note.title, body: note.body, updated_at: ts };
         await updateRowAt("notes", target.rowNumber, updated);
-        data.notes = raw.notes.map((e) => (e.data.id === Number(note.id) ? updated : e.data));
+        setTableCache(
+          "notes",
+          (rowEntries.notes || []).map((e) =>
+            e.data.id === Number(note.id) ? { rowNumber: e.rowNumber, data: updated } : e
+          ),
+          Boolean(rowEntriesFresh.notes)
+        );
         return Number(note.id);
       }
-      const id = maxId(raw.notes) + 1;
+      const id = generateUniqueId("notes");
       const inserted = { id, title: note.title, body: note.body, created_at: ts, updated_at: ts };
-      await appendRows("notes", [inserted]);
-      data.notes = [...raw.notes.map((e) => e.data), inserted];
+      const range = await appendRows("notes", [inserted]);
+      recordAppendedRows("notes", [inserted], range);
       return id;
-    });
+    }, "notes");
   }
 
   async function deleteNote(id) {
@@ -2173,11 +2333,11 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["notes"]);
-      const rows = raw.notes.filter((e) => e.data.id === targetId).map((e) => e.rowNumber);
-      if (rows.length) await deleteRowsAt("notes", rows);
-      data.notes = raw.notes.filter((e) => e.data.id !== targetId).map((e) => e.data);
-    });
+      const target = await resolveRowById("notes", targetId);
+      if (!target) return;
+      await deleteRowsAt("notes", [target.rowNumber]);
+      recordDeletedRows("notes", [target.rowNumber]);
+    }, "notes");
   }
 
   // ───────────── EXPENSES & REPORTS ─────────────
@@ -2345,44 +2505,110 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
 
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["expenses", "expense_breakdown_items", "tags"]);
-      const id = maxId(raw.expenses) + 1;
+      const id = generateUniqueId("expenses");
       const inserted = { id, ...cleanEntry };
-      await appendRows("expenses", [inserted]);
+      const items = breakdownInput.map((item, i) => ({
+        id: generateUniqueId("expense_breakdown_items"),
+        expense_id: id,
+        label: item.label,
+        amount: Number(item.amount) || 0,
+        sort_order: i,
+      }));
 
-      let nextBreakdowns = raw.expense_breakdown_items.map((e) => e.data);
-      if (breakdownInput.length) {
-        let nextBId = maxId(raw.expense_breakdown_items) + 1;
-        const items = breakdownInput.map((item, i) => ({
-          id: nextBId++,
-          expense_id: id,
-          label: item.label,
-          amount: Number(item.amount) || 0,
-          sort_order: i,
-        }));
-        await appendRows("expense_breakdown_items", items);
-        nextBreakdowns = [...nextBreakdowns, ...items];
+      // Send expense (and optional breakdown) in parallel — 1 network round trip instead of 4!
+      const [expRange, breakdownRange] = await Promise.all([
+        appendRows("expenses", [inserted]),
+        items.length ? appendRows("expense_breakdown_items", items) : Promise.resolve(null),
+      ]);
+
+      recordAppendedRows("expenses", [inserted], expRange);
+      if (items.length) {
+        recordAppendedRows("expense_breakdown_items", items, breakdownRange);
       }
 
-      let nextTags = raw.tags.map((e) => e.data);
+      // Bump tag usage asynchronously without blocking the save UI.
       if (cleanEntry.category_id) {
-        const tagEntry = raw.tags.find((e) => e.data.id === cleanEntry.category_id);
-        if (tagEntry) {
-          const updatedTag = { ...tagEntry.data, usage_count: tagEntry.data.usage_count + 1 };
-          try {
-            await updateRowAt("tags", tagEntry.rowNumber, updatedTag);
-            nextTags = raw.tags.map((e) => (e.data.id === cleanEntry.category_id ? updatedTag : e.data));
-          } catch (_) {
-            // Non-fatal: the expense itself is already confirmed saved on Google Sheets.
-          }
-        }
+        const tagId = cleanEntry.category_id;
+        bumpTagUsage(tagId).catch(() => {});
       }
 
-      data.expenses = [...raw.expenses.map((e) => e.data), inserted];
-      data.expense_breakdown_items = nextBreakdowns;
-      data.tags = nextTags;
       return id;
-    });
+    }, "expenses");
+  }
+
+  async function addSplitExpense({ myEntry, advanceEntry, settlementEntry }) {
+    const cleanMine = {
+      date: myEntry.date,
+      type: myEntry.type,
+      category_id: myEntry.categoryId ? Number(myEntry.categoryId) : null,
+      title: myEntry.title,
+      amount: Number(myEntry.amount) || 0,
+      note: myEntry.note || "",
+      exclude_from_reports: 0,
+    };
+    const cleanAdvance = {
+      date: advanceEntry.date,
+      type: advanceEntry.type,
+      category_id: advanceEntry.categoryId ? Number(advanceEntry.categoryId) : null,
+      title: advanceEntry.title,
+      amount: Number(advanceEntry.amount) || 0,
+      note: advanceEntry.note || "",
+      exclude_from_reports: 1,
+    };
+    const ts = sqlNow();
+
+    if (isDemo) {
+      const myId = maxId(data.expenses) + 1;
+      const advId = myId + 1;
+      data.expenses = [...data.expenses, { id: myId, ...cleanMine }, { id: advId, ...cleanAdvance }];
+      const stId = maxId(data.settlements) + 1;
+      const stRow = {
+        id: stId,
+        direction: settlementEntry.direction || "get",
+        person: settlementEntry.person.trim(),
+        amount: Number(settlementEntry.amount) || 0,
+        note: (settlementEntry.note || "").trim(),
+        settled: 0,
+        created_at: ts,
+        linked_expense_id: advId,
+      };
+      data.settlements = [...data.settlements, stRow];
+      return { myId, advanceId: advId, settlementId: stId };
+    }
+
+    return enqueueWrite(async () => {
+      requireSession();
+      const myId = generateUniqueId("expenses");
+      const advId = generateUniqueId("expenses");
+      const stId = generateUniqueId("settlements");
+      const myRow = { id: myId, ...cleanMine };
+      const advRow = { id: advId, ...cleanAdvance };
+      const stRow = {
+        id: stId,
+        direction: settlementEntry.direction || "get",
+        person: settlementEntry.person.trim(),
+        amount: Number(settlementEntry.amount) || 0,
+        note: (settlementEntry.note || "").trim(),
+        settled: 0,
+        created_at: ts,
+        linked_expense_id: advId,
+      };
+
+      // Write both expense rows in a single append AND the settlement in parallel (~1 round trip total).
+      const [expRange, stRange] = await Promise.all([
+        appendRows("expenses", [myRow, advRow]),
+        appendRows("settlements", [stRow]),
+      ]);
+
+      recordAppendedRows("expenses", [myRow, advRow], expRange);
+      recordAppendedRows("settlements", [stRow], stRange);
+
+      if (cleanMine.category_id) {
+        bumpTagUsage(cleanMine.category_id).catch(() => {});
+      }
+
+      return { myId, advanceId: advId, settlementId: stId };
+    }, "expenses");
   }
 
   async function updateExpense(id, entry) {
@@ -2424,56 +2650,62 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
 
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["expenses", "expense_breakdown_items", "tags"]);
-      const target = raw.expenses.find((e) => e.data.id === targetId);
+      const target = await resolveRowById("expenses", targetId);
       if (!target) {
-        applyRawTable("expenses", raw.expenses);
         throw new SheetsError("NOT_FOUND", "This expense no longer exists in Google Sheets. Please refresh.");
       }
 
       const updated = { ...target.data, ...cleanPatch };
-      await updateRowAt("expenses", target.rowNumber, updated);
+      const updateTask = updateRowAt("expenses", target.rowNumber, updated);
 
-      const oldBreakdownRows = raw.expense_breakdown_items
-        .filter((e) => e.data.expense_id === targetId)
-        .map((e) => e.rowNumber);
-      if (oldBreakdownRows.length) {
-        await deleteRowsAt("expense_breakdown_items", oldBreakdownRows);
-      }
-
-      const keptBreakdowns = raw.expense_breakdown_items
-        .filter((e) => e.data.expense_id !== targetId)
-        .map((e) => e.data);
-      let nextBreakdowns = keptBreakdowns;
-      if (breakdownInput.length) {
-        let nextBId = maxId(keptBreakdowns) + 1;
-        const items = breakdownInput.map((item, i) => ({
-          id: nextBId++,
-          expense_id: targetId,
-          label: item.label,
-          amount: Number(item.amount) || 0,
-          sort_order: i,
-        }));
-        await appendRows("expense_breakdown_items", items);
-        nextBreakdowns = [...keptBreakdowns, ...items];
-      }
-
-      let nextTags = raw.tags.map((e) => e.data);
-      if (cleanPatch.category_id) {
-        const tagEntry = raw.tags.find((e) => e.data.id === cleanPatch.category_id);
-        if (tagEntry) {
-          const updatedTag = { ...tagEntry.data, usage_count: tagEntry.data.usage_count + 1 };
-          try {
-            await updateRowAt("tags", tagEntry.rowNumber, updatedTag);
-            nextTags = raw.tags.map((e) => (e.data.id === cleanPatch.category_id ? updatedTag : e.data));
-          } catch (_) {}
+      const hasCachedBreakdowns =
+        rowEntriesFresh.expense_breakdown_items &&
+        (rowEntries.expense_breakdown_items || []).some((e) => e.data.expense_id === targetId);
+      if (!breakdownInput.length && !hasCachedBreakdowns) {
+        await updateTask;
+      } else {
+        const [, bRaw] = await Promise.all([updateTask, fetchRawTables(["expense_breakdown_items"])]);
+        const oldBreakdownRows = bRaw.expense_breakdown_items
+          .filter((e) => e.data.expense_id === targetId)
+          .map((e) => e.rowNumber);
+        if (oldBreakdownRows.length) {
+          await deleteRowsAt("expense_breakdown_items", oldBreakdownRows);
         }
+        const keptBreakdowns = bRaw.expense_breakdown_items
+          .filter((e) => e.data.expense_id !== targetId)
+          .map((e) => e.data);
+        let nextBreakdowns = keptBreakdowns;
+        if (breakdownInput.length) {
+          const items = breakdownInput.map((item, i) => ({
+            id: generateUniqueId("expense_breakdown_items"),
+            expense_id: targetId,
+            label: item.label,
+            amount: Number(item.amount) || 0,
+            sort_order: i,
+          }));
+          await appendRows("expense_breakdown_items", items);
+          nextBreakdowns = [...keptBreakdowns, ...items];
+          rowEntriesFresh.expense_breakdown_items = false;
+        } else {
+          setTableCache(
+            "expense_breakdown_items",
+            bRaw.expense_breakdown_items.filter((e) => e.data.expense_id !== targetId),
+            false
+          );
+        }
+        data.expense_breakdown_items = nextBreakdowns;
       }
 
-      data.expenses = raw.expenses.map((e) => (e.data.id === targetId ? updated : e.data));
-      data.expense_breakdown_items = nextBreakdowns;
-      data.tags = nextTags;
-    });
+      if (cleanPatch.category_id) {
+        bumpTagUsage(cleanPatch.category_id).catch(() => {});
+      }
+
+      setTableCache(
+        "expenses",
+        (rowEntries.expenses || []).map((e) => (e.data.id === targetId ? { rowNumber: e.rowNumber, data: updated } : e)),
+        Boolean(rowEntriesFresh.expenses)
+      );
+    }, "expenses");
   }
 
   async function deleteExpense(id) {
@@ -2485,18 +2717,25 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     }
     return enqueueWrite(async () => {
       requireSession();
-      const raw = await fetchRawTables(["expenses", "expense_breakdown_items"]);
-      const breakdownRows = raw.expense_breakdown_items
-        .filter((e) => e.data.expense_id === targetId)
-        .map((e) => e.rowNumber);
-      const expenseRows = raw.expenses.filter((e) => e.data.id === targetId).map((e) => e.rowNumber);
-      if (breakdownRows.length) await deleteRowsAt("expense_breakdown_items", breakdownRows);
-      if (expenseRows.length) await deleteRowsAt("expenses", expenseRows);
-      data.expense_breakdown_items = raw.expense_breakdown_items
-        .filter((e) => e.data.expense_id !== targetId)
-        .map((e) => e.data);
-      data.expenses = raw.expenses.filter((e) => e.data.id !== targetId).map((e) => e.data);
-    });
+      const target = await resolveRowById("expenses", targetId);
+      const hasBreakdowns = (data.expense_breakdown_items || []).some((b) => b.expense_id === targetId);
+      if (target) {
+        await deleteRowsAt("expenses", [target.rowNumber]);
+        recordDeletedRows("expenses", [target.rowNumber]);
+      }
+      if (hasBreakdowns) {
+        const bRaw = await fetchRawTables(["expense_breakdown_items"]);
+        const breakdownRows = bRaw.expense_breakdown_items
+          .filter((e) => e.data.expense_id === targetId)
+          .map((e) => e.rowNumber);
+        if (breakdownRows.length) await deleteRowsAt("expense_breakdown_items", breakdownRows);
+        setTableCache(
+          "expense_breakdown_items",
+          bRaw.expense_breakdown_items.filter((e) => e.data.expense_id !== targetId),
+          false
+        );
+      }
+    }, "expenses");
   }
 
   // ───────────── PERIODS ─────────────
@@ -2668,6 +2907,7 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     getMonthlyIncomeReport,
     getCategoryIncomeHistory,
     addExpense,
+    addSplitExpense,
     updateExpense,
     deleteExpense,
     getAllPeriodDays,

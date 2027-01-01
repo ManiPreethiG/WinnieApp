@@ -1213,6 +1213,9 @@ async function getCategoryIncomeHistory(category, monthPrefix) {
 async function addExpense(entry) {
   return sheetsStore.addExpense(entry);
 }
+async function addSplitExpense(splitPayload) {
+  return sheetsStore.addSplitExpense(splitPayload);
+}
 async function updateExpense(id, entry) {
   return sheetsStore.updateExpense(id, entry);
 }
@@ -2841,29 +2844,26 @@ function AddExpenseModal({ visible, date, editingEntry, onClose, onSaved }) {
         const friendLabel = splitPerson.trim() || "Friends";
         const splitMeta = `Split ₹${amountNum} ÷ ${count}`;
 
-        await addExpense({
-          ...payload,
-          amount: myShare,
-          note: [noteToSave, `(Your share of ${splitMeta})`].filter(Boolean).join(" · "),
-          excludeFromReports: false,
-        });
-
-        const advanceId = await addExpense({
-          date,
-          type: "expense",
-          categoryId: category?.id ?? null,
-          title: `Split advance: ${title.trim()}`,
-          amount: friendsShare,
-          note: `Paid for ${friendLabel} (${splitMeta})`,
-          excludeFromReports: true,
-        });
-
-        await addSettlement({
-          direction: "get",
-          person: friendLabel,
-          amount: friendsShare,
-          note: `${title.trim()} (${splitMeta})`,
-          linkedExpenseId: advanceId,
+        await addSplitExpense({
+          myEntry: {
+            ...payload,
+            amount: myShare,
+            note: [noteToSave, `(Your share of ${splitMeta})`].filter(Boolean).join(" · "),
+          },
+          advanceEntry: {
+            date,
+            type: "expense",
+            categoryId: category?.id ?? null,
+            title: `Split advance: ${title.trim()}`,
+            amount: friendsShare,
+            note: `Paid for ${friendLabel} (${splitMeta})`,
+          },
+          settlementEntry: {
+            direction: "get",
+            person: friendLabel,
+            amount: friendsShare,
+            note: `${title.trim()} (${splitMeta})`,
+          },
         });
       } else {
         await addExpense({
@@ -6525,7 +6525,7 @@ export default function App() {
     const email = authData?.user?.email;
     const runForegroundRefresh = () => {
       if (!email || authData?.token === "demo-token") return;
-      if (Date.now() - lastForegroundRefreshRef.current < 2000) return;
+      if (Date.now() - lastForegroundRefreshRef.current < 30000) return;
       lastForegroundRefreshRef.current = Date.now();
       refreshFromGoogleSheets()
         .then((result) => {
