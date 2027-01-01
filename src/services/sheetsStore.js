@@ -9,7 +9,7 @@ export const SHEETS_SPREADSHEET_NAME = "WinnieApp_Data";
 
 export const TABLE_COLUMNS = {
   profile: ["email", "name", "gender", "updated_at"],
-  expenses: ["id", "date", "type", "category_id", "title", "amount", "note"],
+  expenses: ["id", "date", "type", "category_id", "title", "amount", "note", "exclude_from_reports"],
   expense_breakdown_items: ["id", "expense_id", "label", "amount", "sort_order"],
   tags: ["id", "kind", "name", "usage_count"],
   rituals: ["id", "name", "emoji", "sort_order"],
@@ -20,7 +20,7 @@ export const TABLE_COLUMNS = {
   notes: ["id", "title", "body", "created_at", "updated_at"],
   buy_items: ["id", "title", "completed", "price_min", "price_max", "sort_order", "created_at"],
   tasks: ["id", "title", "description", "due_date", "due_time", "priority", "category", "repeat", "completed", "google_event_id", "created_at"],
-  settlements: ["id", "direction", "person", "amount", "note", "settled", "created_at"],
+  settlements: ["id", "direction", "person", "amount", "note", "settled", "created_at", "linked_expense_id"],
 };
 
 export const TABLE_NAMES = Object.keys(TABLE_COLUMNS);
@@ -144,6 +144,7 @@ function normalizeRow(tableName, raw) {
         title: toStr(raw.title),
         amount: toNum(raw.amount, 0),
         note: toStr(raw.note, ""),
+        exclude_from_reports: toNum(raw.exclude_from_reports, 0) ? 1 : 0,
       };
     case "expense_breakdown_items":
       return {
@@ -225,6 +226,7 @@ function normalizeRow(tableName, raw) {
         note: toStr(raw.note, ""),
         settled: toNum(raw.settled, 0) ? 1 : 0,
         created_at: toStr(raw.created_at),
+        linked_expense_id: toNullableId(raw.linked_expense_id),
       };
     default:
       return { ...raw };
@@ -2059,7 +2061,7 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     return sortSettlements(data.settlements);
   }
 
-  async function addSettlement({ direction, person, amount, note = "" }) {
+  async function addSettlement({ direction, person, amount, note = "", linkedExpenseId = null }) {
     const ts = sqlNow();
     const rowBase = {
       direction,
@@ -2068,6 +2070,7 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
       note: note.trim(),
       settled: 0,
       created_at: ts,
+      linked_expense_id: linkedExpenseId ? Number(linkedExpenseId) : null,
     };
     if (isDemo) {
       const id = maxId(data.settlements) + 1;
@@ -2202,6 +2205,7 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
         title: e.title,
         amount: e.amount,
         note: e.note || "",
+        exclude_from_reports: e.exclude_from_reports ? 1 : 0,
         breakdown_count: breakdownCounts.get(e.id) || 0,
       }));
   }
@@ -2249,7 +2253,7 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     let income = 0;
     let expense = 0;
     for (const e of data.expenses) {
-      if (e.date.startsWith(prefix)) {
+      if (e.date.startsWith(prefix) && !e.exclude_from_reports) {
         if (e.type === "income") income += e.amount;
         else if (e.type === "expense") expense += e.amount;
       }
@@ -2262,7 +2266,7 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     const tMap = tagNameMap();
     const totals = new Map();
     for (const e of data.expenses) {
-      if (e.type !== type || !e.date.startsWith(prefix)) continue;
+      if (e.type !== type || !e.date.startsWith(prefix) || e.exclude_from_reports) continue;
       const cat = (e.category_id ? tMap.get(Number(e.category_id)) : null) || "Uncategorised";
       totals.set(cat, (totals.get(cat) || 0) + e.amount);
     }
@@ -2276,7 +2280,7 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
     const prefix = monthPrefix ? `${monthPrefix}-` : null;
     return data.expenses
       .filter((e) => {
-        if (e.type !== type) return false;
+        if (e.type !== type || e.exclude_from_reports) return false;
         const cat = (e.category_id ? tMap.get(Number(e.category_id)) : null) || "Uncategorised";
         if (cat !== category) return false;
         if (prefix && !e.date.startsWith(prefix)) return false;
@@ -2313,6 +2317,7 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
       title: entry.title,
       amount: Number(entry.amount) || 0,
       note: entry.note || "",
+      exclude_from_reports: entry.excludeFromReports ? 1 : 0,
     };
     const breakdownInput = Array.isArray(entry.breakdown) ? entry.breakdown : [];
 
@@ -2389,6 +2394,7 @@ export function createSheetsStore({ fetchFn = null, onRefreshToken = null, now =
       title: entry.title,
       amount: Number(entry.amount) || 0,
       note: entry.note || "",
+      exclude_from_reports: entry.excludeFromReports ? 1 : 0,
     };
     const breakdownInput = Array.isArray(entry.breakdown) ? entry.breakdown : [];
 

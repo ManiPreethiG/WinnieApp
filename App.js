@@ -1163,8 +1163,8 @@ async function toggleSettlement(id) {
   return sheetsStore.toggleSettlement(id);
 }
 
-async function addSettlement({ direction, person, amount, note = "" }) {
-  return sheetsStore.addSettlement({ direction, person, amount, note });
+async function addSettlement({ direction, person, amount, note = "", linkedExpenseId = null }) {
+  return sheetsStore.addSettlement({ direction, person, amount, note, linkedExpenseId });
 }
 
 async function deleteSettlement(id) {
@@ -2741,9 +2741,18 @@ function AddExpenseModal({ visible, date, editingEntry, onClose, onSaved }) {
   const [toPlace, setToPlace] = useState("");
   const [showBreakdown, setShowBreakdown] = useState(false);
   const [breakdown, setBreakdown] = useState([]);
+  const [includeInReports, setIncludeInReports] = useState(true);
+  const [splitEnabled, setSplitEnabled] = useState(false);
+  const [splitCount, setSplitCount] = useState("2");
+  const [splitPerson, setSplitPerson] = useState("");
   const [saving, setSaving] = useState(false);
   const isEditing = !!editingEntry;
   const accent = entryType === "income" ? colors.positive : colors.expense;
+
+  const totalAmountNum = Number(amount) || 0;
+  const parsedSplitCount = Math.max(2, Math.floor(Number(splitCount) || 2));
+  const mySharePreview = Math.round((totalAmountNum / parsedSplitCount) * 100) / 100;
+  const friendsSharePreview = Math.round((totalAmountNum - mySharePreview) * 100) / 100;
 
   useEffect(() => {
     if (!visible) return;
@@ -2758,6 +2767,10 @@ function AddExpenseModal({ visible, date, editingEntry, onClose, onSaved }) {
       setToPlace(route.to);
       setBreakdown(editingEntry.breakdown || []);
       setShowBreakdown((editingEntry.breakdown || []).length > 0);
+      setIncludeInReports(!editingEntry.exclude_from_reports);
+      setSplitEnabled(false);
+      setSplitCount("2");
+      setSplitPerson("");
     } else {
       setEntryType("expense");
       setTitle("");
@@ -2768,6 +2781,10 @@ function AddExpenseModal({ visible, date, editingEntry, onClose, onSaved }) {
       setToPlace("");
       setShowBreakdown(false);
       setBreakdown([]);
+      setIncludeInReports(true);
+      setSplitEnabled(false);
+      setSplitCount("2");
+      setSplitPerson("");
     }
   }, [visible, editingEntry]);
 
@@ -2813,9 +2830,46 @@ function AddExpenseModal({ visible, date, editingEntry, onClose, onSaved }) {
         breakdown: breakdown.length > 0 ? breakdown : undefined,
       };
       if (isEditing) {
-        await updateExpense(editingEntry.id, payload);
+        await updateExpense(editingEntry.id, {
+          ...payload,
+          excludeFromReports: !includeInReports,
+        });
+      } else if (entryType === "expense" && splitEnabled) {
+        const count = Math.max(2, Math.floor(Number(splitCount) || 2));
+        const myShare = Math.round((amountNum / count) * 100) / 100;
+        const friendsShare = Math.round((amountNum - myShare) * 100) / 100;
+        const friendLabel = splitPerson.trim() || "Friends";
+        const splitMeta = `Split ₹${amountNum} ÷ ${count}`;
+
+        await addExpense({
+          ...payload,
+          amount: myShare,
+          note: [noteToSave, `(Your share of ${splitMeta})`].filter(Boolean).join(" · "),
+          excludeFromReports: false,
+        });
+
+        const advanceId = await addExpense({
+          date,
+          type: "expense",
+          categoryId: category?.id ?? null,
+          title: `Split advance: ${title.trim()}`,
+          amount: friendsShare,
+          note: `Paid for ${friendLabel} (${splitMeta})`,
+          excludeFromReports: true,
+        });
+
+        await addSettlement({
+          direction: "get",
+          person: friendLabel,
+          amount: friendsShare,
+          note: `${title.trim()} (${splitMeta})`,
+          linkedExpenseId: advanceId,
+        });
       } else {
-        await addExpense(payload);
+        await addExpense({
+          ...payload,
+          excludeFromReports: !includeInReports,
+        });
       }
       onSaved();
       onClose();
@@ -2961,6 +3015,87 @@ function AddExpenseModal({ visible, date, editingEntry, onClose, onSaved }) {
               </View>
             )}
 
+            {/* SPLIT BILL TOGGLE (for new expenses) */}
+            {!isEditing && entryType === "expense" && (
+              <View style={{ marginTop: 10 }}>
+                <Pressable
+                  onPress={() => setSplitEnabled((v) => !v)}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 6 }}
+                >
+                  <View style={[s.buyCheckbox, splitEnabled && { backgroundColor: colors.notes, borderColor: colors.notes }]}>
+                    {splitEnabled && <Text style={s.buyCheckmark}>✓</Text>}
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ color: colors.text, fontSize: 13, fontWeight: "700" }}>
+                      Split with friends?
+                    </Text>
+                    <Text style={s.dateSub}>
+                      Counts only your share in reports & tracks the rest in Give & Get
+                    </Text>
+                  </View>
+                </Pressable>
+
+                {splitEnabled && (
+                  <View style={[s.breakdownBox, { marginTop: 6, gap: 8 }]}>
+                    <View style={{ flexDirection: "row", gap: 8 }}>
+                      <View style={{ width: 92 }}>
+                        <Text style={[s.label, { marginTop: 0 }]}>People</Text>
+                        <TextInput
+                          value={splitCount}
+                          onChangeText={setSplitCount}
+                          placeholder="2"
+                          placeholderTextColor={colors.textFaint}
+                          keyboardType="number-pad"
+                          cursorColor={colors.text}
+                          style={[s.input, { color: colors.text }]}
+                        />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={[s.label, { marginTop: 0 }]}>Friend(s) name</Text>
+                        <TextInput
+                          value={splitPerson}
+                          onChangeText={setSplitPerson}
+                          placeholder="e.g. Flatmates, Rahul"
+                          placeholderTextColor={colors.textFaint}
+                          cursorColor={colors.text}
+                          style={[s.input, { color: colors.text }]}
+                        />
+                      </View>
+                    </View>
+                    {totalAmountNum > 0 && (
+                      <Text style={{ color: colors.textMuted, fontSize: 12, fontWeight: "600" }}>
+                        Your share (in reports): <Text style={{ color: colors.expense, fontWeight: "800" }}>₹{mySharePreview}</Text>
+                        {"  ·  "}
+                        Friends owe you: <Text style={{ color: colors.positive, fontWeight: "800" }}>₹{friendsSharePreview}</Text>
+                      </Text>
+                    )}
+                  </View>
+                )}
+              </View>
+            )}
+
+            {/* SHOW IN REPORTS TOGGLE (for non-split entries) */}
+            {(isEditing || !splitEnabled) && (
+              <Pressable
+                onPress={() => setIncludeInReports((v) => !v)}
+                style={{ flexDirection: "row", alignItems: "center", gap: 10, marginTop: 10, paddingVertical: 6 }}
+              >
+                <View style={[s.buyCheckbox, includeInReports && { backgroundColor: accent, borderColor: accent }]}>
+                  {includeInReports && <Text style={s.buyCheckmark}>✓</Text>}
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ color: colors.text, fontSize: 13, fontWeight: "700" }}>
+                    Show in reports
+                  </Text>
+                  <Text style={s.dateSub}>
+                    {includeInReports
+                      ? "Counts in your balance and monthly reports"
+                      : "Counts in your balance only (hidden from reports)"}
+                  </Text>
+                </View>
+              </Pressable>
+            )}
+
             {/* SAVE BUTTON */}
             <Pressable
               onPress={handleSave}
@@ -3078,6 +3213,7 @@ function EntryCard({ entry, onDeleted, onEdit, interactive = true, showDate = fa
         : null,
       amount: entry.amount,
       note: entry.note || "",
+      exclude_from_reports: entry.exclude_from_reports ? 1 : 0,
       breakdown: items,
     });
   }
@@ -3107,7 +3243,13 @@ function EntryCard({ entry, onDeleted, onEdit, interactive = true, showDate = fa
           <View style={{ flexShrink: 1 }}>
             <Text style={s.entryTitle}>{entry.title}</Text>
             <Text style={s.entryCategory} numberOfLines={1}>
-              {[entry.category_name, showDate ? relativeDayLabel(entry.date) : null].filter(Boolean).join(" · ")}
+              {[
+                entry.category_name,
+                showDate ? relativeDayLabel(entry.date) : null,
+                entry.exclude_from_reports ? "Not in reports" : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
             </Text>
             {!!entry.note && (
               <Text style={[s.entryCategory, { color: colors.text, marginTop: 2 }]} numberOfLines={2}>
@@ -3548,6 +3690,9 @@ function ExpenseReportsScreen() {
   const [accountBalance, setAccountBalance] = useState(0);
   const [includeDebts, setIncludeDebts] = useState(false);
   const [giveGetMinimized, setGiveGetMinimized] = useState(false);
+  const [settleModalItem, setSettleModalItem] = useState(null);
+  const [settleShowInReports, setSettleShowInReports] = useState(false);
+  const [settlingBusy, setSettlingBusy] = useState(false);
 
   const spinAnim = useRef(new Animated.Value(0)).current;
   const pulseAnim = useRef(new Animated.Value(1)).current;
@@ -3691,6 +3836,37 @@ function ExpenseReportsScreen() {
     setAccountBalance(balance || 0);
   }
 
+  async function handleConfirmSettle({ recordEntry }) {
+    if (!settleModalItem) return;
+    const item = settleModalItem;
+    const isGet = item.direction === "get";
+    setSettlingBusy(true);
+    try {
+      if (recordEntry) {
+        const entryType = isGet ? "income" : "expense";
+        const catName = isGet ? "Received" : "Paid";
+        const tag = await getOrCreateTag(entryType, item.linked_expense_id ? "Split Repayment" : catName).catch(() => null);
+        await addExpense({
+          date: todayISO(),
+          type: entryType,
+          categoryId: tag?.id ?? null,
+          title: isGet ? `Received from ${item.person}` : `Paid to ${item.person}`,
+          amount: Number(item.amount) || 0,
+          note: item.note || (item.linked_expense_id ? "Split reimbursement" : "From Give & Get"),
+          excludeFromReports: !settleShowInReports,
+        });
+      }
+      await toggleSettlement(item.id);
+      setSettleModalItem(null);
+      setSettleShowInReports(false);
+      await load();
+    } catch (err) {
+      notify("Couldn't complete settlement", err?.message || "Please check your connection and try again.");
+    } finally {
+      setSettlingBusy(false);
+    }
+  }
+
   function renderSettleGroup(title, groupRows, tint) {
     return (
       <View style={{ marginTop: 4 }}>
@@ -3703,12 +3879,17 @@ function ExpenseReportsScreen() {
               <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
                 <Pressable
                   onPress={async () => {
-                    try {
-                      await toggleSettlement(item.id);
-                      await refreshSettlements();
-                    } catch (err) {
-                      notify("Couldn't update settlement", err?.message || "Please check your connection and try again.");
+                    if (item.settled) {
+                      try {
+                        await toggleSettlement(item.id);
+                        await refreshSettlements();
+                      } catch (err) {
+                        notify("Couldn't update settlement", err?.message || "Please check your connection and try again.");
+                      }
+                      return;
                     }
+                    setSettleShowInReports(false);
+                    setSettleModalItem(item);
                   }}
                   style={[s.buyCheckbox, item.settled && s.buyCheckboxCompleted]}
                 >
@@ -3723,7 +3904,11 @@ function ExpenseReportsScreen() {
                   >
                     {item.person}
                   </Text>
-                  {item.note ? <Text style={s.dateSub}>{item.note}</Text> : null}
+                  {item.note ? (
+                    <Text style={s.dateSub}>{item.note}</Text>
+                  ) : item.linked_expense_id ? (
+                    <Text style={s.dateSub}>Split bill share</Text>
+                  ) : null}
                 </View>
                 <Text
                   style={{
@@ -4136,6 +4321,115 @@ function ExpenseReportsScreen() {
           </>
         )}
       </ScrollView>
+
+      {/* Settle Give / Get Dialog */}
+      <Modal
+        visible={!!settleModalItem}
+        animationType="fade"
+        transparent
+        onRequestClose={() => {
+          if (!settlingBusy) setSettleModalItem(null);
+        }}
+      >
+        <View style={s.popupOverlay}>
+          <Pressable
+            style={s.popupBackdropDismiss}
+            onPress={() => {
+              if (!settlingBusy) setSettleModalItem(null);
+            }}
+          />
+          {settleModalItem && (
+            <View style={[s.popupCard, cardShadow]}>
+              <View style={s.popupHeader}>
+                <Text style={s.popupHeaderTitle}>
+                  {settleModalItem.direction === "get" ? "Mark as Received" : "Mark as Paid"}
+                </Text>
+                <TouchableOpacity
+                  onPress={() => {
+                    if (!settlingBusy) setSettleModalItem(null);
+                  }}
+                  style={s.popupCloseBtn}
+                  accessibilityLabel="Close"
+                  accessibilityRole="button"
+                >
+                  <Text style={s.popupCloseText}>✕</Text>
+                </TouchableOpacity>
+              </View>
+
+              <Text style={{ color: colors.text, fontSize: 14, lineHeight: 20, marginBottom: 14 }}>
+                {settleModalItem.direction === "get"
+                  ? `Add ₹${Number(settleModalItem.amount).toFixed(0)} received from ${settleModalItem.person} as Income?`
+                  : `Add ₹${Number(settleModalItem.amount).toFixed(0)} paid to ${settleModalItem.person} as Expense?`}
+              </Text>
+
+              <Pressable
+                onPress={() => setSettleShowInReports((v) => !v)}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 10,
+                  padding: 12,
+                  borderRadius: 12,
+                  backgroundColor: colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: settleShowInReports ? colors.notes : colors.border,
+                  marginBottom: 14,
+                }}
+              >
+                <View
+                  style={[
+                    s.buyCheckbox,
+                    settleShowInReports && { backgroundColor: colors.notes, borderColor: colors.notes },
+                  ]}
+                >
+                  {settleShowInReports && <Text style={s.buyCheckmark}>✓</Text>}
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ color: colors.text, fontSize: 13, fontWeight: "700" }}>
+                    Show in reports
+                  </Text>
+                  <Text style={s.dateSub}>
+                    {settleShowInReports
+                      ? `Will be included in ${settleModalItem.direction === "get" ? "Income" : "Expense"} reports`
+                      : `Updates your balance only — skipped from ${settleModalItem.direction === "get" ? "Income" : "Expense"} reports`}
+                  </Text>
+                </View>
+              </Pressable>
+
+              <Pressable
+                onPress={() => handleConfirmSettle({ recordEntry: true })}
+                disabled={settlingBusy}
+                style={[
+                  s.saveBtn,
+                  {
+                    backgroundColor: settleModalItem.direction === "get" ? colors.positive : colors.expense,
+                    opacity: settlingBusy ? 0.6 : 1,
+                    marginTop: 0,
+                  },
+                ]}
+              >
+                <Text style={s.saveBtnText}>
+                  {settlingBusy
+                    ? "Saving…"
+                    : settleModalItem.direction === "get"
+                    ? "Add Income & Mark Received"
+                    : "Add Expense & Mark Paid"}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => handleConfirmSettle({ recordEntry: false })}
+                disabled={settlingBusy}
+                style={{ marginTop: 10, alignItems: "center", paddingVertical: 8 }}
+              >
+                <Text style={{ color: colors.textMuted, fontSize: 12, fontWeight: "600" }}>
+                  Just mark done (don&apos;t change balance)
+                </Text>
+              </Pressable>
+            </View>
+          )}
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -4680,6 +4974,88 @@ function ProfileModal({ visible, onClose, authData, onUpdateUser, onSignOut, the
   const [notificationsEnabled, setNotificationsFlag] = useState(true);
 
   async function pickProfilePhoto() {
+    if (Platform.OS === "web" && typeof document !== "undefined") {
+      try {
+        setPickingPhoto(true);
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = "image/*";
+        input.style.display = "none";
+        document.body.appendChild(input);
+
+        const dataUrl = await new Promise((resolve, reject) => {
+          let settled = false;
+          let focusTimer = null;
+          const onFocus = () => {
+            if (focusTimer) clearTimeout(focusTimer);
+            focusTimer = setTimeout(() => {
+              if (!settled && (!input.files || input.files.length === 0)) {
+                finish(resolve, null);
+              }
+            }, 1000);
+          };
+          const finish = (fn, val) => {
+            if (settled) return;
+            settled = true;
+            if (focusTimer) clearTimeout(focusTimer);
+            window.removeEventListener("focus", onFocus);
+            input.remove();
+            fn(val);
+          };
+          input.addEventListener("change", () => {
+            const file = input.files?.[0];
+            if (!file) {
+              finish(resolve, null);
+              return;
+            }
+            const reader = new FileReader();
+            reader.onload = () => {
+              const rawUrl = String(reader.result || "");
+              if (!rawUrl) {
+                finish(resolve, null);
+                return;
+              }
+              const img = new window.Image();
+              img.onload = () => {
+                try {
+                  const maxSide = 256;
+                  const scale = Math.min(1, maxSide / Math.max(img.width || maxSide, img.height || maxSide));
+                  const canvas = document.createElement("canvas");
+                  canvas.width = Math.max(1, Math.round((img.width || maxSide) * scale));
+                  canvas.height = Math.max(1, Math.round((img.height || maxSide) * scale));
+                  const ctx = canvas.getContext("2d");
+                  if (!ctx) {
+                    finish(resolve, rawUrl);
+                    return;
+                  }
+                  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                  finish(resolve, canvas.toDataURL("image/jpeg", 0.8));
+                } catch {
+                  finish(resolve, rawUrl);
+                }
+              };
+              img.onerror = () => finish(resolve, rawUrl);
+              img.src = rawUrl;
+            };
+            reader.onerror = () => finish(reject, new Error("Couldn't read the selected image."));
+            reader.readAsDataURL(file);
+          });
+          input.addEventListener("cancel", () => finish(resolve, null));
+          window.addEventListener("focus", onFocus);
+          input.click();
+        });
+
+        if (dataUrl) {
+          await onUpdateUser({ ...user, picture: dataUrl });
+        }
+      } catch (err) {
+        notify("Couldn't pick photo", err?.message || "Try again.");
+      } finally {
+        setPickingPhoto(false);
+      }
+      return;
+    }
+
     try {
       setPickingPhoto(true);
       const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -4694,7 +5070,7 @@ function ProfileModal({ visible, onClose, authData, onUpdateUser, onSignOut, the
         quality: 0.85,
       });
       if (!result.canceled && result.assets?.[0]?.uri) {
-        onUpdateUser({ ...user, picture: result.assets[0].uri });
+        await onUpdateUser({ ...user, picture: result.assets[0].uri });
       }
     } catch (err) {
       notify("Couldn't pick photo", err?.message || "Try again.");
