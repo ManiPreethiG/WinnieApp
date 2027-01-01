@@ -36,7 +36,6 @@ import {
   Switch,
   useWindowDimensions,
 } from "react-native";
-import * as SQLite from "expo-sqlite";
 import Svg, { Circle } from "react-native-svg";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import * as WebBrowser from "expo-web-browser";
@@ -50,6 +49,15 @@ import EditableImage from "./src/components/EditableImage";
 import ZenitsuLoader from "./src/components/ZenitsuLoader";
 import RadialCategoryMenu from "./src/components/RadialCategoryMenu";
 import { setThemeColors as setSharedThemeColors } from "./src/constants/theme";
+import {
+  createSheetsStore,
+  normalizeEmail,
+} from "./src/services/sheetsStore";
+import {
+  isMigrationVerified,
+  markMigrationVerified,
+  readLocalDataForAccount,
+} from "./src/services/localMigration";
 import * as ImagePicker from "expo-image-picker";
 let Notifications = null;
 if (Platform.OS !== "web") {
@@ -472,7 +480,6 @@ const STORAGE_KEYS = {
   REFRESH: "@winnie_refresh_token",
   EXPIRES: "@winnie_token_expires",
   LAST_EMAIL: "@winnie_last_email",
-  LEGACY_OWNER: "@winnie_legacy_db_owner",
   THEME: "@winnie_theme_mode",
   NOTIFICATIONS: "@winnie_notifications",
   NOTIFIED_SLOTS: "@winnie_notified_slots",
@@ -480,12 +487,13 @@ const STORAGE_KEYS = {
   GIVE_GET_MINIMIZED: "@winnie_give_get_minimized",
 };
 
-const SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const LEGACY_DB_NAME = "daybook.db";
+function sheetIdStorageKey(email) {
+  return `@winnie_sheet_id:${normalizeEmail(email)}`;
+}
 
 export async function getStoredAuth() {
   try {
-    const [token, userStr, gender, sheetId, refreshToken, expiresAt] = await Promise.all([
+    const [token, userStr, gender, legacySheetId, refreshToken, expiresAt] = await Promise.all([
       AsyncStorage.getItem(STORAGE_KEYS.TOKEN),
       AsyncStorage.getItem(STORAGE_KEYS.USER),
       AsyncStorage.getItem(STORAGE_KEYS.GENDER),
@@ -493,9 +501,16 @@ export async function getStoredAuth() {
       AsyncStorage.getItem(STORAGE_KEYS.REFRESH),
       AsyncStorage.getItem(STORAGE_KEYS.EXPIRES),
     ]);
+    const user = userStr ? JSON.parse(userStr) : null;
+    let sheetId = null;
+    if (user?.email) {
+      sheetId = await AsyncStorage.getItem(sheetIdStorageKey(user.email));
+      // Only adopt legacy global sheetId if no account-scoped key exists yet; ownership is verified via Drive/profile tab before use.
+      if (!sheetId && legacySheetId) sheetId = legacySheetId;
+    }
     return {
       token,
-      user: userStr ? JSON.parse(userStr) : null,
+      user,
       gender,
       sheetId,
       refreshToken,
@@ -512,11 +527,14 @@ export async function saveAuthData({ token, user, gender, sheetId, refreshToken,
     if (token !== undefined) pairs.push([STORAGE_KEYS.TOKEN, token || ""]);
     if (user !== undefined) pairs.push([STORAGE_KEYS.USER, user ? JSON.stringify(user) : ""]);
     if (gender !== undefined) pairs.push([STORAGE_KEYS.GENDER, gender || ""]);
-    if (sheetId !== undefined) pairs.push([STORAGE_KEYS.SHEET_ID, sheetId || ""]);
     if (refreshToken !== undefined) pairs.push([STORAGE_KEYS.REFRESH, refreshToken || ""]);
     if (expiresAt !== undefined) pairs.push([STORAGE_KEYS.EXPIRES, expiresAt ? String(expiresAt) : ""]);
-    if (user?.email && String(user.email).toLowerCase() !== "explorer@winnie.app") {
-      pairs.push([STORAGE_KEYS.LAST_EMAIL, String(user.email).trim().toLowerCase()]);
+    const resolvedEmail = normalizeEmail(user?.email);
+    if (resolvedEmail && resolvedEmail !== "explorer@winnie.app") {
+      pairs.push([STORAGE_KEYS.LAST_EMAIL, resolvedEmail]);
+      if (sheetId !== undefined) {
+        pairs.push([sheetIdStorageKey(resolvedEmail), sheetId || ""]);
+      }
     }
     if (pairs.length > 0) {
       await AsyncStorage.multiSet(pairs);
@@ -537,279 +555,24 @@ export async function clearAuthData() {
       STORAGE_KEYS.EXPIRES,
     ]);
     activeToken = null;
-    activeSheetId = null;
+    sheetsStore.clearSession();
   } catch (e) {
     console.log("[Auth] Error clearing auth data:", e);
   }
 }
 
-function syncStampKey(email) {
-  return `@winnie_last_sync:${String(email || "").trim().toLowerCase()}`;
-}
-
-const SHEETS_SPREADSHEET_NAME = "WinnieApp_Data";
 let activeToken = null;
-let activeSheetId = null;
 
-export function setSheetsContext(token, sheetId) {
-  activeToken = token;
-  activeSheetId = sheetId;
-}
-
-const TABLE_COLUMNS = {
-  profile: ["email", "name", "gender", "updated_at"],
-  expenses: ["id", "date", "type", "category_id", "title", "amount", "note"],
-  expense_breakdown_items: ["id", "expense_id", "label", "amount", "sort_order"],
-  tags: ["id", "kind", "name", "usage_count"],
-  rituals: ["id", "name", "emoji", "sort_order"],
-  ritual_logs: ["date", "ritual_id", "completed"],
-  daily_checkins: ["date", "studied", "ate_healthy"],
-  period_days: ["date"],
-  learning_notes: ["id", "date", "body", "created_at", "updated_at"],
-  notes: ["id", "title", "body", "created_at", "updated_at"],
-  buy_items: ["id", "title", "completed", "price_min", "price_max", "sort_order", "created_at"],
-  tasks: ["id", "title", "description", "due_date", "due_time", "priority", "category", "repeat", "completed", "google_event_id", "created_at"],
-  settlements: ["id", "direction", "person", "amount", "note", "settled", "created_at"],
-};
-
-export async function createOrFindSpreadsheet(token) {
-  if (!token) return null;
-  try {
-    const searchRes = await fetch(
-      `https://www.googleapis.com/drive/v3/files?q=name%3D'${SHEETS_SPREADSHEET_NAME}'%20and%20trashed%3Dfalse&fields=files(id,name)`,
-      {
-        headers: { Authorization: `Bearer ${token}` },
-      }
-    );
-    if (searchRes.ok) {
-      const searchData = await searchRes.json();
-      if (searchData.files && searchData.files.length > 0) {
-        return searchData.files[0].id;
-      }
-    }
-
-    const sheetTitles = Object.keys(TABLE_COLUMNS);
-    const createRes = await fetch("https://sheets.googleapis.com/v4/spreadsheets", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        properties: { title: SHEETS_SPREADSHEET_NAME },
-        sheets: sheetTitles.map((title) => ({
-          properties: { title },
-        })),
-      }),
-    });
-
-    if (!createRes.ok) {
-      return null;
-    }
-
-    const createData = await createRes.json();
-    const newSheetId = createData.spreadsheetId;
-
-    const dataUpdates = sheetTitles.map((title) => ({
-      range: `${title}!A1`,
-      majorDimension: "ROWS",
-      values: [TABLE_COLUMNS[title]],
-    }));
-
-    await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${newSheetId}/values:batchUpdate`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          valueInputOption: "USER_ENTERED",
-          data: dataUpdates,
-        }),
-      }
-    );
-
-    return newSheetId;
-  } catch (err) {
-    console.log("[SheetsSync] Error creating/finding spreadsheet:", err);
-    return null;
-  }
-}
-
-export async function syncTableToSheet(tableName) {
-  if (!activeToken || !activeSheetId) return;
-  const columns = TABLE_COLUMNS[tableName];
-  if (!columns) return;
-
-  try {
-    const db = await getDb();
-    let rows = [];
-    if (tableName === "profile") {
-      const auth = await getStoredAuth();
-      if (auth.user) {
-        rows = [[auth.user.email || "", auth.user.name || "", auth.gender || "", new Date().toISOString()]];
-      }
-    } else {
-      const colsSql = columns.join(", ");
-      rows = await db.getAllAsync(`SELECT ${colsSql} FROM ${tableName}`);
-      rows = rows.map((r) => columns.map((col) => (r[col] !== undefined && r[col] !== null ? String(r[col]) : "")));
-    }
-
-    const values = [columns, ...rows];
-
-    const clearRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${activeSheetId}/values/${encodeURIComponent(tableName)}:clear`,
-      {
-        method: "POST",
-        headers: { Authorization: `Bearer ${activeToken}` },
-      }
-    );
-    if (!clearRes.ok && clearRes.status !== 404) {
-      const detail = await clearRes.text().catch(() => "");
-      throw new Error(sheetErrorMessage(clearRes.status, detail));
-    }
-
-    const putRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${activeSheetId}/values/${encodeURIComponent(tableName)}!A1?valueInputOption=USER_ENTERED`,
-      {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${activeToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          range: `${tableName}!A1`,
-          majorDimension: "ROWS",
-          values,
-        }),
-      }
-    );
-    if (!putRes.ok) {
-      const detail = await putRes.text().catch(() => "");
-      throw new Error(sheetErrorMessage(putRes.status, detail));
-    }
-  } catch (err) {
-    console.log(`[SheetsSync] Sync error for ${tableName}:`, err?.message || err);
-    throw err;
-  }
-}
-
-function sheetErrorMessage(status, detail) {
-  if (status === 401) return "Google sign-in expired. Log out and sign in again to sync.";
-  if (status === 403) return "Sheets permission is missing. Log out, sign in again, and allow Google Sheets.";
-  return `Google Sheets returned ${status}. ${String(detail || "").slice(0, 140)}`;
-}
-
-// Saves stay on this phone. Sheets are updated once a day, or when Sync now is tapped.
-export function triggerTableSync() {}
-
-async function ensureSheetTabs(token, sheetId) {
-  const metaRes = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets.properties.title`,
-    { headers: { Authorization: `Bearer ${token}` } }
-  );
-  if (!metaRes.ok) return;
-  const meta = await metaRes.json();
-  const existing = new Set((meta.sheets || []).map((sheet) => sheet.properties?.title));
-  const missing = Object.keys(TABLE_COLUMNS).filter((title) => !existing.has(title));
-  if (missing.length === 0) return;
-
-  const addRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}:batchUpdate`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      requests: missing.map((title) => ({ addSheet: { properties: { title } } })),
-    }),
-  });
-  if (!addRes.ok) return;
-
-  await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values:batchUpdate`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      valueInputOption: "USER_ENTERED",
-      data: missing.map((title) => ({
-        range: `${title}!A1`,
-        majorDimension: "ROWS",
-        values: [TABLE_COLUMNS[title]],
-      })),
-    }),
-  });
-}
-
-export async function restoreAllFromSheets(token, sheetId) {
-  if (!token || !sheetId) return null;
-  try {
-    const db = await getDb();
-    let restoredGender = null;
-    let restoredRows = 0;
-
-    for (const title of Object.keys(TABLE_COLUMNS)) {
-      const res = await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(title)}!A1:Z`,
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      if (!res.ok) continue;
-      const data = await res.json();
-      const values = data.values || [];
-      if (values.length <= 1) continue;
-      const header = values[0];
-      const dataRows = values.slice(1);
-
-      if (title === "profile") {
-        const genderIdx = header.indexOf("gender");
-        if (genderIdx !== -1 && dataRows[0] && dataRows[0][genderIdx]) {
-          restoredGender = dataRows[0][genderIdx];
-        }
-        continue;
-      }
-
-      const cols = header.filter((col) => TABLE_COLUMNS[title].includes(col));
-      if (cols.length === 0) continue;
-      await db.runAsync(`DELETE FROM ${title}`);
-      const placeholders = cols.map(() => "?").join(", ");
-      for (const row of dataRows) {
-        if (!row || row.every((cell) => cell == null || cell === "")) continue;
-        const rowVals = cols.map((col) => {
-          const cell = row[header.indexOf(col)];
-          return cell === undefined || cell === null ? "" : cell;
-        });
-        try {
-          await db.runAsync(
-            `INSERT OR REPLACE INTO ${title} (${cols.join(", ")}) VALUES (${placeholders})`,
-            rowVals
-          );
-          restoredRows += 1;
-        } catch (err) {
-          console.log("[SheetsSync] Skipped a row in", title, err?.message || err);
-        }
-      }
-    }
-
-    return { gender: restoredGender, restoredRows };
-  } catch (e) {
-    console.log("[SheetsSync] Error restoring data:", e);
-    return null;
-  }
-}
-
-async function ensureFreshToken() {
+async function ensureFreshToken({ force = false } = {}) {
   const auth = await getStoredAuth();
   if (!auth.token || auth.token === "demo-token") return null;
   const expiresAt = Number(auth.expiresAt || 0);
-  if (expiresAt && expiresAt - Date.now() > 60 * 1000) {
+  if (!force && expiresAt && expiresAt - Date.now() > 60 * 1000) {
     activeToken = auth.token;
     return auth.token;
   }
   if (!auth.refreshToken) {
+    if (force) return null;
     activeToken = auth.token;
     return auth.token;
   }
@@ -826,8 +589,7 @@ async function ensureFreshToken() {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.access_token) {
-      activeToken = auth.token;
-      return auth.token;
+      return force ? null : auth.token;
     }
     const nextExpires = Date.now() + (Number(data.expires_in) || 3600) * 1000;
     await saveAuthData({ token: data.access_token, expiresAt: nextExpires });
@@ -835,651 +597,226 @@ async function ensureFreshToken() {
     return data.access_token;
   } catch (err) {
     console.log("[Auth] Token refresh failed:", err?.message || err);
-    activeToken = auth.token;
-    return auth.token;
+    return force ? null : auth.token;
   }
 }
 
-export async function syncIfNeeded({ force = false, email } = {}) {
-  const auth = await getStoredAuth();
-  const accountEmail = email || auth.user?.email || "";
-  if (!auth.token || auth.token === "demo-token") {
-    return { ok: false, skipped: true, message: "Sign in with Google to sync this phone." };
+// Single source of truth: Google Sheets (with isolated in-memory demo mode for explorer@winnie.app)
+export const sheetsStore = createSheetsStore({
+  onRefreshToken: () => ensureFreshToken({ force: true }),
+});
+
+async function connectAndLoadAccount({ token, user, isDemo = false }) {
+  const email = normalizeEmail(user?.email);
+  if (!email) {
+    throw new Error("Could not verify your Gmail address. Please sign in again.");
   }
 
-  const stampKey = syncStampKey(accountEmail);
-  const last = Number((await AsyncStorage.getItem(stampKey)) || 0);
-  if (!force && last && Date.now() - last < SYNC_INTERVAL_MS) {
-    return { ok: true, skipped: true, lastSyncAt: last, message: "Saved on this phone. Next Google Sheets sync is within a day." };
-  }
-
-  const token = await ensureFreshToken();
-  if (!token) {
-    return { ok: false, message: "Google sign-in expired. Log out and sign in again to sync." };
-  }
-
-  let sheetId = auth.sheetId || null;
-  if (!sheetId) {
-    sheetId = await createOrFindSpreadsheet(token);
-    if (sheetId) await saveAuthData({ sheetId });
-  }
-  if (!sheetId) {
-    return { ok: false, message: "Couldn't open your Google Sheet. Log out, sign in again, and allow Sheets access." };
-  }
-
-  setSheetsContext(token, sheetId);
-  await ensureSheetTabs(token, sheetId);
-
-  const db = await getDb();
-  const hasLocal = await localHasUserData(db);
-  if (!hasLocal) {
-    const restored = await restoreAllFromSheets(token, sheetId);
-    const now = Date.now();
-    const gotRows = (restored?.restoredRows || 0) > 0;
-    if (gotRows || force) await AsyncStorage.setItem(stampKey, String(now));
+  if (isDemo || token === "demo-token") {
+    sheetsStore.configureSession({
+      token: "demo-token",
+      ownerEmail: email,
+      sheetId: null,
+      isDemo: true,
+    });
+    await sheetsStore.seedDefaultsIfEmpty();
     return {
       ok: true,
-      direction: "download",
-      gender: restored?.gender || null,
-      lastSyncAt: gotRows || force ? now : last || null,
-      message: gotRows
-        ? "Downloaded this Gmail's data from Google Sheets onto this phone."
-        : "Nothing in Google Sheets yet. New entries stay on this phone until you tap Sync now.",
+      sheetId: null,
+      gender: null,
+      lastSyncAt: null,
+      migratedCount: 0,
+      message: "Demo mode (in-memory only, not linked to Google Sheets).",
     };
   }
 
-  const failures = [];
-  for (const tableName of Object.keys(TABLE_COLUMNS)) {
-    try {
-      await syncTableToSheet(tableName);
-    } catch (err) {
-      failures.push(err?.message || String(err));
+  const freshToken = (await ensureFreshToken()) || token;
+  if (!freshToken) {
+    throw new Error("Your Google sign-in has expired. Please sign out and sign in again.");
+  }
+  activeToken = freshToken;
+
+  const [scopedSheetId, legacySheetId] = await Promise.all([
+    AsyncStorage.getItem(sheetIdStorageKey(email)),
+    AsyncStorage.getItem(STORAGE_KEYS.SHEET_ID),
+  ]);
+  const cachedSheetId = scopedSheetId || legacySheetId || null;
+
+  const sheetId = await sheetsStore.findOrCreateSpreadsheet({
+    token: freshToken,
+    email,
+    cachedSheetId,
+  });
+
+  await AsyncStorage.setItem(sheetIdStorageKey(email), sheetId);
+  await AsyncStorage.removeItem(STORAGE_KEYS.SHEET_ID).catch(() => {});
+
+  sheetsStore.configureSession({
+    token: freshToken,
+    ownerEmail: email,
+    sheetId,
+    isDemo: false,
+  });
+
+  let migratedCount = 0;
+  let migrationMessage = "";
+  const alreadyMigrated = await isMigrationVerified(email);
+  if (!alreadyMigrated) {
+    const local = await readLocalDataForAccount(email);
+    if (local.tables && local.userRowCount > 0) {
+      const migResult = await sheetsStore.migrateLocalData(local.tables);
+      if (migResult.verified) {
+        await markMigrationVerified(email, {
+          sheetId,
+          totalMigrated: migResult.totalMigrated,
+          migratedCounts: migResult.migratedCounts,
+        });
+        migratedCount = migResult.totalMigrated;
+        if (migratedCount > 0) {
+          migrationMessage = `Migrated ${migratedCount} local ${migratedCount === 1 ? "entry" : "entries"} to Google Sheets.`;
+        }
+      }
+    } else {
+      await sheetsStore.refreshAll({ force: true });
+      await markMigrationVerified(email, { sheetId, totalMigrated: 0, migratedCounts: {} });
     }
+  } else {
+    await sheetsStore.refreshAll({ force: true });
   }
-  if (failures.length === Object.keys(TABLE_COLUMNS).length) {
-    return { ok: false, message: failures[0] || "Sync failed." };
-  }
-  const now = Date.now();
-  await AsyncStorage.setItem(stampKey, String(now));
+
+  await sheetsStore.seedDefaultsIfEmpty();
+
+  const remoteProfile = sheetsStore.getProfile();
+  const lastSyncAt = Date.now();
   return {
     ok: true,
-    direction: "upload",
-    lastSyncAt: now,
-    message: failures.length
-      ? "Uploaded this phone's data. Some tabs could not be updated."
-      : "Uploaded this phone's data to Google Sheets.",
+    sheetId,
+    gender: remoteProfile?.gender || null,
+    lastSyncAt,
+    migratedCount,
+    message: migrationMessage || "Synced live with Google Sheets.",
   };
 }
 
-// ───────────── DATABASE ─────────────
-let dbInstance = null;
-let activeDbName = null;
-
-function accountDbName(email) {
-  const raw = String(email || "local").trim().toLowerCase();
-  let hash = 2166136261;
-  for (let i = 0; i < raw.length; i++) {
-    hash ^= raw.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
+async function refreshFromGoogleSheets() {
+  const session = sheetsStore.getSessionInfo();
+  if (session.isDemo) {
+    return { ok: true, skipped: true, message: "Demo mode (not linked to Google Sheets)." };
   }
-  const slug = raw.replace(/[^a-z0-9]+/g, "").slice(0, 20) || "user";
-  return `winnie_${slug}_${(hash >>> 0).toString(16)}.db`;
+  const freshToken = await ensureFreshToken();
+  if (!freshToken) {
+    throw new Error("Your Google sign-in has expired. Please sign out and sign in again.");
+  }
+  activeToken = freshToken;
+  const auth = await getStoredAuth();
+  const email = normalizeEmail(session.ownerEmail || auth.user?.email);
+  let sheetId = session.sheetId || auth.sheetId || null;
+  if (!sheetId && email) {
+    sheetId = await sheetsStore.findOrCreateSpreadsheet({
+      token: freshToken,
+      email,
+      cachedSheetId: null,
+    });
+    await AsyncStorage.setItem(sheetIdStorageKey(email), sheetId);
+  }
+  sheetsStore.configureSession({
+    token: freshToken,
+    ownerEmail: email,
+    sheetId,
+    isDemo: false,
+  });
+  const res = await sheetsStore.refreshAll({ force: true });
+  return {
+    ok: true,
+    gender: res.gender,
+    lastSyncAt: res.lastLoadedAt || Date.now(),
+    message: "Loaded latest data from Google Sheets.",
+  };
 }
 
-async function closeActiveDb() {
-  if (!dbInstance) {
-    activeDbName = null;
-    return;
-  }
-  try {
-    await dbInstance.closeAsync();
-  } catch (_) {}
-  dbInstance = null;
-  activeDbName = null;
-}
-
-async function useAccountDatabase(email) {
-  const name = accountDbName(email);
-  if (dbInstance && activeDbName === name) return dbInstance;
-  await closeActiveDb();
-  activeDbName = name;
-  dbInstance = await SQLite.openDatabaseAsync(name);
-  return dbInstance;
-}
-
-async function getDb() {
-  if (!dbInstance) {
-    if (!activeDbName) throw new Error("Sign in before saving.");
-    dbInstance = await SQLite.openDatabaseAsync(activeDbName);
-  }
-  return dbInstance;
-}
-
-const DEFAULT_RITUALS = [
-  { name: "Exercise", emoji: "🏃", sort_order: 1 },
-  { name: "Study", emoji: "📚", sort_order: 2 },
-  { name: "Ate Healthy", emoji: "🥗", sort_order: 3 },
-];
-
-async function initDatabase() {
-  const db = await getDb();
-  try {
-    await db.execAsync("PRAGMA journal_mode = WAL;");
-  } catch (err) {
-    console.log("[DB] WAL mode is unavailable here:", err?.message || err);
-  }
-  await db.execAsync(`
-    CREATE TABLE IF NOT EXISTS tags (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      kind TEXT NOT NULL,
-      name TEXT NOT NULL,
-      usage_count INTEGER NOT NULL DEFAULT 0,
-      UNIQUE(kind, name)
-    );
-
-    CREATE TABLE IF NOT EXISTS expenses (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      date TEXT NOT NULL,
-      type TEXT NOT NULL,
-      category_id INTEGER,
-      title TEXT NOT NULL,
-      amount REAL NOT NULL,
-      note TEXT NOT NULL DEFAULT ''
-    );
-
-    CREATE TABLE IF NOT EXISTS expense_breakdown_items (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      expense_id INTEGER NOT NULL,
-      label TEXT NOT NULL,
-      amount REAL NOT NULL,
-      sort_order INTEGER NOT NULL DEFAULT 0
-    );
-
-    CREATE TABLE IF NOT EXISTS period_days (
-      date TEXT PRIMARY KEY
-    );
-
-    CREATE TABLE IF NOT EXISTS rituals (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      emoji TEXT NOT NULL DEFAULT '✨',
-      sort_order INTEGER NOT NULL DEFAULT 0
-    );
-
-    CREATE TABLE IF NOT EXISTS ritual_logs (
-      date TEXT NOT NULL,
-      ritual_id INTEGER NOT NULL,
-      completed INTEGER NOT NULL DEFAULT 1,
-      PRIMARY KEY (date, ritual_id)
-    );
-
-    CREATE TABLE IF NOT EXISTS daily_checkins (
-      date TEXT PRIMARY KEY,
-      studied INTEGER NOT NULL DEFAULT 0,
-      ate_healthy INTEGER NOT NULL DEFAULT 0
-    );
-
-    CREATE TABLE IF NOT EXISTS learning_notes (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      date TEXT NOT NULL,
-      body TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS notes (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL DEFAULT '',
-      body TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS buy_items (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL,
-      completed INTEGER NOT NULL DEFAULT 0,
-      price_min REAL DEFAULT 0,
-      price_max REAL DEFAULT 0,
-      sort_order INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS tasks (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL,
-      description TEXT DEFAULT '',
-      due_date TEXT NOT NULL,
-      due_time TEXT DEFAULT '09:00',
-      priority TEXT NOT NULL DEFAULT 'medium',
-      category TEXT NOT NULL DEFAULT 'General',
-      repeat TEXT NOT NULL DEFAULT 'none',
-      completed INTEGER NOT NULL DEFAULT 0,
-      google_event_id TEXT DEFAULT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS settlements (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      direction TEXT NOT NULL CHECK (direction IN ('give', 'get')),
-      person TEXT NOT NULL,
-      amount REAL NOT NULL,
-      note TEXT DEFAULT '',
-      settled INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-  `);
-
-  await db.runAsync(`ALTER TABLE buy_items ADD COLUMN price_min REAL DEFAULT 0`).catch(() => {});
-  await db.runAsync(`ALTER TABLE buy_items ADD COLUMN price_max REAL DEFAULT 0`).catch(() => {});
-  await db.runAsync(`ALTER TABLE buy_items ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`).catch(() => {});
-  await db.runAsync(`ALTER TABLE tasks ADD COLUMN google_event_id TEXT DEFAULT NULL`).catch(() => {});
-  await db.runAsync(`ALTER TABLE expenses ADD COLUMN note TEXT DEFAULT ''`).catch(() => {});
-  return db;
-}
-
-const USER_DATA_TABLES = [
-  "expenses",
-  "notes",
-  "learning_notes",
-  "buy_items",
-  "tasks",
-  "settlements",
-  "period_days",
-  "ritual_logs",
-  "daily_checkins",
-];
-
-async function localHasUserData(db) {
-  for (const table of USER_DATA_TABLES) {
-    try {
-      const row = await db.getFirstAsync(`SELECT 1 as ok FROM ${table} LIMIT 1`);
-      if (row) return true;
-    } catch (_) {}
-  }
-  return false;
-}
-
-async function copyUserTables(source, dest) {
-  for (const table of Object.keys(TABLE_COLUMNS)) {
-    if (table === "profile") continue;
-    const cols = TABLE_COLUMNS[table];
-    let rows = [];
-    try {
-      rows = await source.getAllAsync(`SELECT * FROM ${table}`);
-    } catch (_) {
-      continue;
-    }
-    if (!rows?.length) continue;
-    const placeholders = cols.map(() => "?").join(", ");
-    for (const row of rows) {
-      try {
-        await dest.runAsync(
-          `INSERT OR REPLACE INTO ${table} (${cols.join(", ")}) VALUES (${placeholders})`,
-          cols.map((col) => (row[col] === undefined || row[col] === null ? "" : row[col]))
-        );
-      } catch (err) {
-        console.log("[DB] Skipped a copied row in", table, err?.message || err);
-      }
-    }
-  }
-}
-
-async function claimLegacyData(email) {
-  const normalized = String(email || "").trim().toLowerCase();
-  if (!normalized || !dbInstance) return;
-  const [claimed, lastEmail] = await Promise.all([
-    AsyncStorage.getItem(STORAGE_KEYS.LEGACY_OWNER),
-    AsyncStorage.getItem(STORAGE_KEYS.LAST_EMAIL),
-  ]);
-  if (claimed) return;
-  const ownerEmail = String(lastEmail || "").trim().toLowerCase();
-  // Only the account already using this phone inherits the old shared database.
-  if (!ownerEmail || ownerEmail !== normalized) return;
-  if (await localHasUserData(dbInstance)) {
-    await AsyncStorage.setItem(STORAGE_KEYS.LEGACY_OWNER, normalized);
-    return;
-  }
-
-  let legacy = null;
-  try {
-    legacy = await SQLite.openDatabaseAsync(LEGACY_DB_NAME);
-    if (!(await localHasUserData(legacy))) return;
-    await copyUserTables(legacy, dbInstance);
-    await AsyncStorage.setItem(STORAGE_KEYS.LEGACY_OWNER, normalized);
-  } catch (err) {
-    console.log("[DB] Could not adopt the previous database:", err?.message || err);
-  } finally {
-    if (legacy) {
-      try {
-        await legacy.closeAsync();
-      } catch (_) {}
-    }
-  }
-}
-
-async function seedDefaults() {
-  const db = await getDb();
-  const countRow = await db.getFirstAsync(`SELECT COUNT(*) as count FROM rituals`);
-  if (!countRow || countRow.count === 0) {
-    for (const ritual of DEFAULT_RITUALS) {
-      await db.runAsync(`INSERT INTO rituals (name, emoji, sort_order) VALUES (?, ?, ?)`, [
-        ritual.name,
-        ritual.emoji,
-        ritual.sort_order,
-      ]);
-    }
-  }
-  const starterTags = [
-    ["expense", "Food"],
-    ["expense", "Transport"],
-    ["expense", "Groceries"],
-    ["expense", "Shopping"],
-    ["expense", "Bills"],
-    ["expense", "Health"],
-    ["income", "Salary"],
-    ["income", "Investments"],
-    ["income", "Gift"],
-  ];
-  for (const [kind, name] of starterTags) {
-    await db.runAsync(`INSERT OR IGNORE INTO tags (kind, name, usage_count) VALUES (?, ?, 0)`, [kind, name]);
-  }
-}
-
-async function prepareAccount(email) {
-  await useAccountDatabase(email || "local");
-  await initDatabase();
-  await claimLegacyData(email || "local");
-}
-
-// ───────────── RITUAL QUERIES ─────────────
+// ───────────── RITUAL QUERIES (GOOGLE SHEETS) ─────────────
 async function listRituals() {
-  const db = await getDb();
-  return db.getAllAsync(`SELECT * FROM rituals ORDER BY sort_order ASC, id ASC`);
+  return sheetsStore.listRituals();
 }
 async function addRitual(name, emoji) {
-  const db = await getDb();
-  const maxRow = await db.getFirstAsync(`SELECT MAX(sort_order) as maxOrder FROM rituals`);
-  const sort_order = (maxRow?.maxOrder || 0) + 1;
-  const res = await db.runAsync(`INSERT INTO rituals (name, emoji, sort_order) VALUES (?, ?, ?)`, [
-    name.trim(),
-    emoji.trim() || "✨",
-    sort_order,
-  ]);
-  triggerTableSync("rituals");
-  return res.lastInsertRowId;
+  return sheetsStore.addRitual(name, emoji);
 }
 async function updateRitual(id, name, emoji) {
-  const db = await getDb();
-  await db.runAsync(`UPDATE rituals SET name = ?, emoji = ? WHERE id = ?`, [
-    name.trim(),
-    emoji.trim() || "✨",
-    id,
-  ]);
-  triggerTableSync("rituals");
+  return sheetsStore.updateRitual(id, name, emoji);
 }
 async function deleteRitual(id) {
-  const db = await getDb();
-  await db.runAsync(`DELETE FROM ritual_logs WHERE ritual_id = ?`, [id]);
-  await db.runAsync(`DELETE FROM rituals WHERE id = ?`, [id]);
-  triggerTableSync("rituals");
-  triggerTableSync("ritual_logs");
+  return sheetsStore.deleteRitual(id);
 }
 async function reorderRituals(ordered) {
-  const db = await getDb();
-  for (let i = 0; i < ordered.length; i++) {
-    await db.runAsync(`UPDATE rituals SET sort_order = ? WHERE id = ?`, [i + 1, ordered[i].id]);
-  }
-  triggerTableSync("rituals");
+  return sheetsStore.reorderRituals(ordered);
 }
 async function toggleRitualLog(date, ritualId) {
-  const db = await getDb();
-  const existing = await db.getFirstAsync(
-    `SELECT completed FROM ritual_logs WHERE date = ? AND ritual_id = ?`,
-    [date, ritualId]
-  );
-
-  let isCompleted = false;
-  if (existing) {
-    if (existing.completed) {
-      await db.runAsync(`DELETE FROM ritual_logs WHERE date = ? AND ritual_id = ?`, [date, ritualId]);
-      isCompleted = false;
-    } else {
-      await db.runAsync(`UPDATE ritual_logs SET completed = 1 WHERE date = ? AND ritual_id = ?`, [
-        date,
-        ritualId,
-      ]);
-      isCompleted = true;
-    }
-  } else {
-    await db.runAsync(`INSERT INTO ritual_logs (date, ritual_id, completed) VALUES (?, ?, 1)`, [
-      date,
-      ritualId,
-    ]);
-    isCompleted = true;
-  }
-
-  const ritual = await db.getFirstAsync(`SELECT name FROM rituals WHERE id = ?`, [ritualId]);
-  if (ritual) {
-    const lower = ritual.name.toLowerCase();
-    if (lower.includes("study")) {
-      const cRow = await db.getFirstAsync(`SELECT studied FROM daily_checkins WHERE date = ?`, [date]);
-      if (cRow) {
-        await db.runAsync(`UPDATE daily_checkins SET studied = ? WHERE date = ?`, [
-          isCompleted ? 1 : 0,
-          date,
-        ]);
-      } else {
-        await db.runAsync(
-          `INSERT INTO daily_checkins (date, studied, ate_healthy) VALUES (?, ?, 0)`,
-          [date, isCompleted ? 1 : 0]
-        );
-      }
-    }
-  }
-
-  triggerTableSync("ritual_logs");
-  triggerTableSync("daily_checkins");
-  return isCompleted;
+  return sheetsStore.toggleRitualLog(date, ritualId);
+}
+async function toggleStudyDay(dateStr) {
+  return sheetsStore.toggleStudyDay(dateStr);
 }
 async function getRitualLogsForDates(dates) {
-  const db = await getDb();
-  if (dates.length === 0) return {};
-  const placeholders = dates.map(() => "?").join(",");
-  const rows = await db.getAllAsync(
-    `SELECT date, ritual_id FROM ritual_logs WHERE date IN (${placeholders}) AND completed = 1`,
-    dates
-  );
-  const map = {};
-  dates.forEach((d) => {
-    map[d] = new Set();
-  });
-  rows.forEach((r) => {
-    if (!map[r.date]) map[r.date] = new Set();
-    map[r.date].add(r.ritual_id);
-  });
-  return map;
+  return sheetsStore.getRitualLogsForDates(dates);
 }
-
 async function getRitualLogsForMonth(ritualId, year, month) {
-  const db = await getDb();
-  const prefix = `${year}-${String(month + 1).padStart(2, "0")}`;
-  const rows = await db.getAllAsync(
-    `SELECT date FROM ritual_logs WHERE ritual_id = ? AND completed = 1 AND date LIKE ?`,
-    [ritualId, `${prefix}-%`]
-  );
-  return new Set(rows.map((r) => r.date));
+  return sheetsStore.getRitualLogsForMonth(ritualId, year, month);
 }
 
-// ───────────── STREAK QUERIES ─────────────
-function calculateContinuousStreaks(allActiveDates) {
-  const sorted = Array.from(new Set(allActiveDates)).sort();
-  const set = new Set(sorted);
-  const today = todayISO();
-  const yesterday = addDays(today, -1);
-
-  let currentStreak = 0;
-  let checkDate = today;
-  if (set.has(today)) {
-    while (set.has(checkDate)) {
-      currentStreak++;
-      checkDate = addDays(checkDate, -1);
-    }
-  } else if (set.has(yesterday)) {
-    checkDate = yesterday;
-    while (set.has(checkDate)) {
-      currentStreak++;
-      checkDate = addDays(checkDate, -1);
-    }
-  } else {
-    currentStreak = 0;
-  }
-
-  let highestStreak = 0;
-  let currentRun = 0;
-  let prev = null;
-  for (const d of sorted) {
-    if (prev === null) {
-      currentRun = 1;
-    } else if (addDays(prev, 1) === d) {
-      currentRun++;
-    } else {
-      currentRun = 1;
-    }
-    if (currentRun > highestStreak) {
-      highestStreak = currentRun;
-    }
-    prev = d;
-  }
-
-  if (currentStreak > highestStreak) {
-    highestStreak = currentStreak;
-  }
-
-  return { currentStreak, highestStreak, activeSet: set };
-}
-
+// ───────────── STREAK QUERIES (GOOGLE SHEETS) ─────────────
 async function getProgressStreakStats() {
-  const db = await getDb();
-  const rows = await db.getAllAsync(`
-    SELECT DISTINCT date FROM (
-      SELECT rl.date FROM ritual_logs rl
-      JOIN rituals r ON r.id = rl.ritual_id
-      WHERE LOWER(r.name) LIKE '%study%' AND rl.completed = 1
-      UNION
-      SELECT date FROM daily_checkins WHERE studied = 1
-    ) ORDER BY date ASC
-  `);
-  const dates = rows.map((r) => r.date);
-  return calculateContinuousStreaks(dates);
+  return sheetsStore.getProgressStreakStats();
 }
 
-// ───────────── TAG QUERIES ─────────────
+// ───────────── TAG QUERIES (GOOGLE SHEETS) ─────────────
 async function listTags(kind) {
-  const db = await getDb();
-  return db.getAllAsync(
-    `SELECT id, kind, name, usage_count FROM tags WHERE kind = ? ORDER BY usage_count DESC, name COLLATE NOCASE ASC`,
-    [kind]
-  );
+  return sheetsStore.listTags(kind);
 }
 async function searchTags(kind, query) {
-  const db = await getDb();
-  return db.getAllAsync(
-    `SELECT id, kind, name, usage_count FROM tags WHERE kind = ? AND name LIKE ? ORDER BY usage_count DESC, name COLLATE NOCASE ASC`,
-    [kind, `%${query}%`]
-  );
+  return sheetsStore.searchTags(kind, query);
 }
 async function getOrCreateTag(kind, name) {
-  const db = await getDb();
-  const existing = await db.getFirstAsync(
-    `SELECT id, kind, name, usage_count FROM tags WHERE kind = ? AND LOWER(name) = LOWER(?)`,
-    [kind, name]
-  );
-  if (existing) return existing;
-  const res = await db.runAsync(`INSERT INTO tags (kind, name, usage_count) VALUES (?, ?, 0)`, [kind, name]);
-  triggerTableSync("tags");
-  return { id: res.lastInsertRowId, kind, name, usage_count: 0 };
+  return sheetsStore.getOrCreateTag(kind, name);
 }
 async function bumpTagUsage(tagId) {
-  const db = await getDb();
-  await db.runAsync(`UPDATE tags SET usage_count = usage_count + 1 WHERE id = ?`, [tagId]);
-  triggerTableSync("tags");
+  return sheetsStore.bumpTagUsage(tagId);
 }
 
-// ───────────── LEARNING NOTES QUERIES ─────────────
+// ───────────── LEARNING NOTES QUERIES (GOOGLE SHEETS) ─────────────
 async function listLearningNotes(date) {
-  const db = await getDb();
-  return db.getAllAsync(`SELECT * FROM learning_notes WHERE date = ? ORDER BY created_at DESC`, [date]);
+  return sheetsStore.listLearningNotes(date);
 }
 async function saveLearningEntry(id, date, body) {
-  const db = await getDb();
-  if (id) {
-    await db.runAsync(`UPDATE learning_notes SET body=?, updated_at=datetime('now') WHERE id=?`, [body, id]);
-  } else {
-    await db.runAsync(`INSERT INTO learning_notes (date, body) VALUES (?,?)`, [date, body]);
-  }
-  triggerTableSync("learning_notes");
+  return sheetsStore.saveLearningEntry(id, date, body);
 }
 async function deleteLearningEntry(id) {
-  const db = await getDb();
-  await db.runAsync(`DELETE FROM learning_notes WHERE id=?`, [id]);
-  triggerTableSync("learning_notes");
+  return sheetsStore.deleteLearningEntry(id);
 }
 
-// ───────────── BUY ITEMS QUERIES ─────────────
+// ───────────── BUY ITEMS QUERIES (GOOGLE SHEETS) ─────────────
 async function listBuyItems() {
-  const db = await getDb();
-  return db.getAllAsync(`SELECT * FROM buy_items ORDER BY completed ASC, sort_order ASC, id ASC`);
+  return sheetsStore.listBuyItems();
 }
 async function addBuyItem(title, priceMin = 0, priceMax = 0) {
-  const db = await getDb();
-  const maxRow = await db.getFirstAsync(`SELECT MAX(sort_order) as maxOrder FROM buy_items`);
-  const sort_order = (maxRow?.maxOrder || 0) + 1;
-  const res = await db.runAsync(
-    `INSERT INTO buy_items (title, completed, price_min, price_max, sort_order) VALUES (?, 0, ?, ?, ?)`,
-    [title.trim(), Number(priceMin) || 0, Number(priceMax) || 0, sort_order]
-  );
-  triggerTableSync("buy_items");
-  return res.lastInsertRowId;
+  return sheetsStore.addBuyItem(title, priceMin, priceMax);
 }
 async function updateBuyItem(id, title, priceMin = 0, priceMax = 0) {
-  const db = await getDb();
-  await db.runAsync(`UPDATE buy_items SET title = ?, price_min = ?, price_max = ? WHERE id = ?`, [
-    title.trim(),
-    Number(priceMin) || 0,
-    Number(priceMax) || 0,
-    id,
-  ]);
-  triggerTableSync("buy_items");
+  return sheetsStore.updateBuyItem(id, title, priceMin, priceMax);
 }
 async function reorderBuyItems(orderedPending) {
-  const db = await getDb();
-  for (let i = 0; i < orderedPending.length; i++) {
-    await db.runAsync(`UPDATE buy_items SET sort_order = ? WHERE id = ?`, [i + 1, orderedPending[i].id]);
-  }
-  triggerTableSync("buy_items");
+  return sheetsStore.reorderBuyItems(orderedPending);
 }
 async function updateBuyItemOrder(id, newOrder) {
-  const db = await getDb();
-  await db.runAsync(`UPDATE buy_items SET sort_order = ? WHERE id = ?`, [newOrder, id]);
-  triggerTableSync("buy_items");
+  return sheetsStore.updateBuyItemOrder(id, newOrder);
 }
 async function toggleBuyItem(id) {
-  const db = await getDb();
-  await db.runAsync(`UPDATE buy_items SET completed = CASE WHEN completed = 0 THEN 1 ELSE 0 END WHERE id = ?`, [id]);
-  triggerTableSync("buy_items");
+  return sheetsStore.toggleBuyItem(id);
 }
 async function deleteBuyItem(id) {
-  const db = await getDb();
-  await db.runAsync(`DELETE FROM buy_items WHERE id = ?`, [id]);
-  triggerTableSync("buy_items");
+  return sheetsStore.deleteBuyItem(id);
 }
 async function getTotalAccountBalance() {
-  const db = await getDb();
-  const row = await db.getFirstAsync(
-    `SELECT SUM(CASE WHEN type = 'income' THEN amount ELSE -amount END) as total FROM expenses`
-  );
-  return row?.total ?? 0;
+  return sheetsStore.getTotalAccountBalance();
 }
 
 // ───────────── GOOGLE CALENDAR API HELPERS ─────────────
@@ -1561,19 +898,17 @@ export async function deleteGoogleCalendarEvent(token, eventId) {
   }
 }
 
-// ───────────── TASKS QUERIES ─────────────
+// ───────────── TASKS QUERIES (GOOGLE SHEETS) ─────────────
 async function listTasks() {
-  const db = await getDb();
-  return db.getAllAsync(`SELECT * FROM tasks ORDER BY completed ASC, due_date ASC, due_time ASC, id ASC`);
+  return sheetsStore.listTasks();
 }
 
 async function addTask({ title, description = "", dueDate = todayISO(), dueTime = "09:00", priority = "medium", category = "General", repeat = "none" }) {
-  const db = await getDb();
   if (await notificationsAreEnabled()) {
     requestNotificationPermission().catch(() => {});
   }
   let googleEventId = null;
-  if (activeToken) {
+  if (activeToken && activeToken !== "demo-token") {
     googleEventId = await syncTaskToGoogleCalendar(activeToken, {
       title,
       description,
@@ -1584,19 +919,23 @@ async function addTask({ title, description = "", dueDate = todayISO(), dueTime 
       repeat,
     });
   }
-  const res = await db.runAsync(
-    `INSERT INTO tasks (title, description, due_date, due_time, priority, category, repeat, completed, google_event_id) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
-    [title.trim(), description.trim(), dueDate, dueTime, priority, category, repeat, googleEventId]
-  );
-  triggerTableSync("tasks");
+  const id = await sheetsStore.addTask({
+    title,
+    description,
+    dueDate,
+    dueTime,
+    priority,
+    category,
+    repeat,
+    googleEventId,
+  });
   checkTaskReminders().catch(() => {});
-  return res.lastInsertRowId;
+  return id;
 }
 
 async function updateTask(id, { title, description, dueDate, dueTime, priority, category, repeat, googleEventId }) {
-  const db = await getDb();
   let newGoogleId = googleEventId;
-  if (activeToken) {
+  if (activeToken && activeToken !== "demo-token") {
     newGoogleId = await syncTaskToGoogleCalendar(activeToken, {
       title,
       description,
@@ -1608,37 +947,29 @@ async function updateTask(id, { title, description, dueDate, dueTime, priority, 
       google_event_id: googleEventId,
     });
   }
-  await db.runAsync(
-    `UPDATE tasks SET title = ?, description = ?, due_date = ?, due_time = ?, priority = ?, category = ?, repeat = ?, google_event_id = ? WHERE id = ?`,
-    [title.trim(), description.trim(), dueDate, dueTime, priority, category, repeat, newGoogleId || googleEventId, id]
-  );
-  triggerTableSync("tasks");
+  await sheetsStore.updateTask(id, {
+    title,
+    description,
+    dueDate,
+    dueTime,
+    priority,
+    category,
+    repeat,
+    googleEventId: newGoogleId || googleEventId,
+  });
   checkTaskReminders().catch(() => {});
 }
 
 async function toggleTask(id) {
-  const db = await getDb();
-  const task = await db.getFirstAsync(`SELECT * FROM tasks WHERE id = ?`, [id]);
-  if (!task) return;
-  if (task.completed === 0 && (task.repeat === "daily" || task.repeat === "day_by_day")) {
-    // When completing a daily repeating task, advance due date to tomorrow so it repeats day by day!
-    const baseDate = task.due_date >= todayISO() ? task.due_date : todayISO();
-    const nextDate = addDays(baseDate, 1);
-    await db.runAsync(`UPDATE tasks SET due_date = ?, completed = 0 WHERE id = ?`, [nextDate, id]);
-  } else {
-    await db.runAsync(`UPDATE tasks SET completed = CASE WHEN completed = 0 THEN 1 ELSE 0 END WHERE id = ?`, [id]);
-  }
-  triggerTableSync("tasks");
+  await sheetsStore.toggleTask(id);
   checkTaskReminders().catch(() => {});
 }
 
 async function deleteTask(id, googleEventId) {
-  const db = await getDb();
-  if (googleEventId && activeToken) {
+  await sheetsStore.deleteTask(id);
+  if (googleEventId && activeToken && activeToken !== "demo-token") {
     deleteGoogleCalendarEvent(activeToken, googleEventId).catch(() => {});
   }
-  await db.runAsync(`DELETE FROM tasks WHERE id = ?`, [id]);
-  triggerTableSync("tasks");
 }
 
 async function notificationsAreEnabled() {
@@ -1825,282 +1156,88 @@ async function checkTaskReminders() {
 }
 
 async function listSettlements() {
-  const db = await getDb();
-  return db.getAllAsync(
-    `SELECT * FROM settlements ORDER BY settled ASC, direction ASC, person COLLATE NOCASE ASC, id ASC`
-  );
+  return sheetsStore.listSettlements();
 }
 
 async function toggleSettlement(id) {
-  const db = await getDb();
-  await db.runAsync(
-    `UPDATE settlements SET settled = CASE WHEN settled = 0 THEN 1 ELSE 0 END WHERE id = ?`,
-    [id]
-  );
-  triggerTableSync("settlements");
+  return sheetsStore.toggleSettlement(id);
 }
 
 async function addSettlement({ direction, person, amount, note = "" }) {
-  const db = await getDb();
-  const result = await db.runAsync(
-    `INSERT INTO settlements (direction, person, amount, note, settled) VALUES (?, ?, ?, ?, 0)`,
-    [direction, person.trim(), amount, note.trim()]
-  );
-  triggerTableSync("settlements");
-  return result.lastInsertRowId;
+  return sheetsStore.addSettlement({ direction, person, amount, note });
 }
 
 async function deleteSettlement(id) {
-  const db = await getDb();
-  await db.runAsync(`DELETE FROM settlements WHERE id = ?`, [id]);
-  triggerTableSync("settlements");
+  return sheetsStore.deleteSettlement(id);
 }
 
-// ───────────── NOTES QUERIES ─────────────
+// ───────────── NOTES QUERIES (GOOGLE SHEETS) ─────────────
 async function listNotes() {
-  const db = await getDb();
-  return db.getAllAsync(`SELECT * FROM notes ORDER BY updated_at DESC, id DESC`);
+  return sheetsStore.listNotes();
 }
 async function saveNote(note) {
-  const db = await getDb();
-  let resultId = note.id;
-  if (note.id) {
-    await db.runAsync(`UPDATE notes SET title=?, body=?, updated_at=datetime('now') WHERE id=?`, [note.title, note.body, note.id]);
-  } else {
-    const result = await db.runAsync(`INSERT INTO notes (title, body) VALUES (?,?)`, [note.title, note.body]);
-    resultId = result.lastInsertRowId;
-  }
-  triggerTableSync("notes");
-  return resultId;
+  return sheetsStore.saveNote(note);
 }
 async function deleteNote(id) {
-  const db = await getDb();
-  await db.runAsync(`DELETE FROM notes WHERE id=?`, [id]);
-  triggerTableSync("notes");
+  return sheetsStore.deleteNote(id);
 }
 
-// ───────────── EXPENSE QUERIES ─────────────
+// ───────────── EXPENSE QUERIES (GOOGLE SHEETS) ─────────────
 async function getEntriesForDate(date) {
-  const db = await getDb();
-  return db.getAllAsync(
-    `SELECT e.id, e.date, e.type, e.category_id, t.name as category_name, e.title, e.amount, e.note,
-            (SELECT COUNT(*) FROM expense_breakdown_items b WHERE b.expense_id = e.id) as breakdown_count
-     FROM expenses e LEFT JOIN tags t ON t.id = e.category_id
-     WHERE e.date = ? ORDER BY e.id DESC`,
-    [date]
-  );
+  return sheetsStore.getEntriesForDate(date);
 }
 async function getBreakdownItems(expenseId) {
-  const db = await getDb();
-  return db.getAllAsync(
-    `SELECT id, label, amount FROM expense_breakdown_items WHERE expense_id = ? ORDER BY sort_order ASC`,
-    [expenseId]
-  );
+  return sheetsStore.getBreakdownItems(expenseId);
 }
 async function getCarriedForwardBalance(date) {
-  const db = await getDb();
-  const row = await db.getFirstAsync(
-    `SELECT SUM(CASE WHEN type = 'income' THEN amount ELSE -amount END) as total FROM expenses WHERE date < ?`,
-    [date]
-  );
-  return row?.total ?? 0;
+  return sheetsStore.getCarriedForwardBalance(date);
 }
 async function getDayTotals(date) {
-  const db = await getDb();
-  const row = await db.getFirstAsync(
-    `SELECT SUM(CASE WHEN type='income' THEN amount ELSE 0 END) as income,
-            SUM(CASE WHEN type='expense' THEN amount ELSE 0 END) as expense
-     FROM expenses WHERE date = ?`,
-    [date]
-  );
-  return { income: row?.income ?? 0, expense: row?.expense ?? 0 };
+  return sheetsStore.getDayTotals(date);
 }
 async function getMonthlySummary(year, month) {
-  const db = await getDb();
-  const prefix = `${year}-${String(month + 1).padStart(2, "0")}`;
-  const row = await db.getFirstAsync(
-    `SELECT SUM(CASE WHEN type='income' THEN amount ELSE 0 END) as income,
-            SUM(CASE WHEN type='expense' THEN amount ELSE 0 END) as expense
-     FROM expenses WHERE date LIKE ?`,
-    [`${prefix}-%`]
-  );
-  return { income: row?.income ?? 0, expense: row?.expense ?? 0 };
+  return sheetsStore.getMonthlySummary(year, month);
 }
 async function getMonthlyExpenseReport(year, month) {
-  const db = await getDb();
-  const prefix = `${year}-${String(month + 1).padStart(2, "0")}`;
-  return db.getAllAsync(
-    `SELECT COALESCE(t.name, 'Uncategorised') AS category, SUM(e.amount) AS total
-     FROM expenses e LEFT JOIN tags t ON t.id=e.category_id
-     WHERE e.type='expense' AND e.date LIKE ?
-     GROUP BY category ORDER BY total DESC`,
-    [`${prefix}-%`]
-  );
+  return sheetsStore.getMonthlyExpenseReport(year, month);
 }
 async function getCategorySpendHistory(category, monthPrefix) {
-  const db = await getDb();
-  if (monthPrefix) {
-    return db.getAllAsync(
-      `SELECT e.id, e.date, e.title, e.amount, e.note
-       FROM expenses e LEFT JOIN tags t ON t.id = e.category_id
-       WHERE e.type = 'expense' AND COALESCE(t.name, 'Uncategorised') = ? AND e.date LIKE ?
-       ORDER BY e.date DESC, e.id DESC`,
-      [category, `${monthPrefix}-%`]
-    );
-  }
-  return db.getAllAsync(
-    `SELECT e.id, e.date, e.title, e.amount, e.note
-     FROM expenses e LEFT JOIN tags t ON t.id = e.category_id
-     WHERE e.type = 'expense' AND COALESCE(t.name, 'Uncategorised') = ?
-     ORDER BY e.date DESC, e.id DESC`,
-    [category]
-  );
+  return sheetsStore.getCategorySpendHistory(category, monthPrefix);
 }
 async function getMonthlyIncomeReport(year, month) {
-  const db = await getDb();
-  const prefix = `${year}-${String(month + 1).padStart(2, "0")}`;
-  return db.getAllAsync(
-    `SELECT COALESCE(t.name, 'Uncategorised') AS category, SUM(e.amount) AS total
-     FROM expenses e LEFT JOIN tags t ON t.id=e.category_id
-     WHERE e.type='income' AND e.date LIKE ?
-     GROUP BY category ORDER BY total DESC`,
-    [`${prefix}-%`]
-  );
+  return sheetsStore.getMonthlyIncomeReport(year, month);
 }
 async function getCategoryIncomeHistory(category, monthPrefix) {
-  const db = await getDb();
-  if (monthPrefix) {
-    return db.getAllAsync(
-      `SELECT e.id, e.date, e.title, e.amount, e.note
-       FROM expenses e LEFT JOIN tags t ON t.id = e.category_id
-       WHERE e.type = 'income' AND COALESCE(t.name, 'Uncategorised') = ? AND e.date LIKE ?
-       ORDER BY e.date DESC, e.id DESC`,
-      [category, `${monthPrefix}-%`]
-    );
-  }
-  return db.getAllAsync(
-    `SELECT e.id, e.date, e.title, e.amount, e.note
-     FROM expenses e LEFT JOIN tags t ON t.id = e.category_id
-     WHERE e.type = 'income' AND COALESCE(t.name, 'Uncategorised') = ?
-     ORDER BY e.date DESC, e.id DESC`,
-    [category]
-  );
+  return sheetsStore.getCategoryIncomeHistory(category, monthPrefix);
 }
 async function addExpense(entry) {
-  const db = await getDb();
-  const result = await db.runAsync(
-    `INSERT INTO expenses (date, type, category_id, title, amount, note) VALUES (?, ?, ?, ?, ?, ?)`,
-    [entry.date, entry.type, entry.categoryId, entry.title, entry.amount, entry.note || ""]
-  );
-  const expenseId = result.lastInsertRowId;
-  if (entry.breakdown && entry.breakdown.length > 0) {
-    for (let i = 0; i < entry.breakdown.length; i++) {
-      const item = entry.breakdown[i];
-      await db.runAsync(
-        `INSERT INTO expense_breakdown_items (expense_id, label, amount, sort_order) VALUES (?, ?, ?, ?)`,
-        [expenseId, item.label, item.amount, i]
-      );
-    }
-  }
-  if (entry.categoryId) await bumpTagUsage(entry.categoryId);
-  triggerTableSync("expenses");
-  triggerTableSync("expense_breakdown_items");
-  return expenseId;
+  return sheetsStore.addExpense(entry);
 }
 async function updateExpense(id, entry) {
-  const db = await getDb();
-  await db.runAsync(`UPDATE expenses SET date=?, type=?, category_id=?, title=?, amount=?, note=? WHERE id=?`, [
-    entry.date,
-    entry.type,
-    entry.categoryId,
-    entry.title,
-    entry.amount,
-    entry.note || "",
-    id,
-  ]);
-  await db.runAsync(`DELETE FROM expense_breakdown_items WHERE expense_id=?`, [id]);
-  if (entry.breakdown && entry.breakdown.length > 0) {
-    for (let i = 0; i < entry.breakdown.length; i++) {
-      const item = entry.breakdown[i];
-      await db.runAsync(
-        `INSERT INTO expense_breakdown_items (expense_id, label, amount, sort_order) VALUES (?, ?, ?, ?)`,
-        [id, item.label, item.amount, i]
-      );
-    }
-  }
-  if (entry.categoryId) await bumpTagUsage(entry.categoryId);
-  triggerTableSync("expenses");
-  triggerTableSync("expense_breakdown_items");
+  return sheetsStore.updateExpense(id, entry);
 }
 async function deleteExpense(id) {
-  const db = await getDb();
-  await db.runAsync(`DELETE FROM expenses WHERE id = ?`, [id]);
-  triggerTableSync("expenses");
-  triggerTableSync("expense_breakdown_items");
+  return sheetsStore.deleteExpense(id);
 }
 
-// ───────────── PERIODS QUERIES ─────────────
+// ───────────── PERIODS QUERIES (GOOGLE SHEETS) ─────────────
 async function getAllPeriodDays() {
-  const db = await getDb();
-  return db.getAllAsync(`SELECT date FROM period_days ORDER BY date ASC`);
+  return sheetsStore.getAllPeriodDays();
 }
 async function togglePeriodDay(date) {
-  const db = await getDb();
-  const existing = await db.getFirstAsync(`SELECT date FROM period_days WHERE date=?`, [date]);
-  if (existing) {
-    await db.runAsync(`DELETE FROM period_days WHERE date=?`, [date]);
-  } else {
-    await db.runAsync(`INSERT INTO period_days (date) VALUES (?)`, [date]);
-  }
-  triggerTableSync("period_days");
+  return sheetsStore.togglePeriodDay(date);
 }
 const PERIOD_SPAN_DAYS = 5;
 
 async function markPeriodFromStart(startDate) {
-  const db = await getDb();
-  const range = Array.from({ length: PERIOD_SPAN_DAYS }, (_, i) => addDays(startDate, i));
-  const months = [...new Set(range.map((d) => d.slice(0, 7)))];
-
-  for (const monthPrefix of months) {
-    const existing = await db.getAllAsync(`SELECT date FROM period_days WHERE date LIKE ?`, [`${monthPrefix}%`]);
-    const incoming = range.filter((d) => d.startsWith(monthPrefix));
-    const union = new Set([...existing.map((row) => row.date), ...incoming]);
-    if (union.size > PERIOD_SPAN_DAYS) {
-      await db.runAsync(`DELETE FROM period_days WHERE date LIKE ?`, [`${monthPrefix}%`]);
-    }
-  }
-
-  for (const date of range) {
-    await db.runAsync(`INSERT OR IGNORE INTO period_days (date) VALUES (?)`, [date]);
-  }
-  triggerTableSync("period_days");
+  return sheetsStore.markPeriodFromStart(startDate);
 }
 
 async function clearPeriodRun(date) {
-  const db = await getDb();
-  const rows = await db.getAllAsync(`SELECT date FROM period_days ORDER BY date ASC`);
-  const marked = new Set(rows.map((row) => row.date));
-  let start = date;
-  while (marked.has(addDays(start, -1))) start = addDays(start, -1);
-
-  const toDelete = [];
-  let cursor = start;
-  while (marked.has(cursor)) {
-    toDelete.push(cursor);
-    cursor = addDays(cursor, 1);
-  }
-  for (const day of toDelete) {
-    await db.runAsync(`DELETE FROM period_days WHERE date=?`, [day]);
-  }
-  triggerTableSync("period_days");
+  return sheetsStore.clearPeriodRun(date);
 }
 async function setMonthPeriodDays(monthPrefix, newDates) {
-  const db = await getDb();
-  await db.runAsync(`DELETE FROM period_days WHERE date LIKE ?`, [`${monthPrefix}%`]);
-  for (const d of newDates.slice(0, 5)) {
-    await db.runAsync(`INSERT INTO period_days (date) VALUES (?)`, [d]);
-  }
-  triggerTableSync("period_days");
+  return sheetsStore.setMonthPeriodDays(monthPrefix, newDates);
 }
 
 // ───────────── GLOBAL APP CONTEXT ─────────────
@@ -2284,8 +1421,12 @@ function TagDropdown({ kind, value, onChange, accentColor, placeholder, containe
     setOpen(false);
   }
   async function handleCreate() {
-    const tag = await getOrCreateTag(kind, query.trim());
-    await handleSelect(tag);
+    try {
+      const tag = await getOrCreateTag(kind, query.trim());
+      await handleSelect(tag);
+    } catch (err) {
+      notify("Couldn't create category", err?.message || "Please check your connection and try again.");
+    }
   }
 
   return (
@@ -2850,9 +1991,13 @@ function RitualModal({ visible, editingRitual, onClose, onSaved, onDeleted }) {
   async function handleDelete() {
     const confirmed = await askConfirm("Delete ritual?", `Remove "${editingRitual.name}"?`);
     if (!confirmed) return;
-    await deleteRitual(editingRitual.id);
-    onDeleted();
-    onClose();
+    try {
+      await deleteRitual(editingRitual.id);
+      onDeleted();
+      onClose();
+    } catch (err) {
+      notify("Couldn't delete", err?.message || "Try again.");
+    }
   }
 
   return (
@@ -2979,11 +2124,15 @@ function HomeScreen({ onRitualTapped }) {
 
   async function handleToggle(ritual) {
     if (isFutureDate(selectedDate)) return;
-    await toggleRitualLog(selectedDate, ritual.id);
-    if (onRitualTapped) {
-      onRitualTapped(ritual);
+    try {
+      await toggleRitualLog(selectedDate, ritual.id);
+      if (onRitualTapped) {
+        onRitualTapped(ritual);
+      }
+      await loadData();
+    } catch (err) {
+      notify("Couldn't update ritual", err?.message || "Please check your connection and try again.");
     }
-    loadData();
   }
 
   function handleAddRitual() {
@@ -2997,8 +2146,14 @@ function HomeScreen({ onRitualTapped }) {
   }
 
   async function handleReorderRituals(next) {
+    const prev = rituals;
     setRituals(next);
-    await reorderRituals(next);
+    try {
+      await reorderRituals(next);
+    } catch (err) {
+      setRituals(prev);
+      notify("Couldn't reorder rituals", err?.message || "Please check your connection and try again.");
+    }
   }
 
   const selectedCompletedSet = logsMap[selectedDate] || new Set();
@@ -3138,22 +2293,12 @@ function ProgressScreen() {
     if (!day) return;
     const dateStr = toISODate(new Date(year, month, day));
     if (isFutureDate(dateStr)) return;
-    const db = await getDb();
-    const studyRitual = await db.getFirstAsync(
-      `SELECT id FROM rituals WHERE LOWER(name) LIKE '%study%' LIMIT 1`
-    );
-    if (studyRitual) {
-      await toggleRitualLog(dateStr, studyRitual.id);
-    } else {
-      const cRow = await db.getFirstAsync(`SELECT studied FROM daily_checkins WHERE date=?`, [dateStr]);
-      const newVal = cRow?.studied ? 0 : 1;
-      await db.runAsync(
-        `INSERT INTO daily_checkins (date, studied, ate_healthy) VALUES (?, ?, 0)
-         ON CONFLICT(date) DO UPDATE SET studied = ?`,
-        [dateStr, newVal, newVal]
-      );
+    try {
+      await toggleStudyDay(dateStr);
+      await loadData();
+    } catch (err) {
+      notify("Couldn't update day", err?.message || "Please check your connection and try again.");
     }
-    loadData();
   }
 
   async function saveLearningNote() {
@@ -3336,12 +2481,16 @@ function ProgressScreen() {
               </Pressable>
               <Pressable
                 onPress={async () => {
-                  await deleteLearningEntry(note.id);
-                  if (editingLearningId === note.id) {
-                    setEditingLearningId(null);
-                    setLearningNote("");
+                  try {
+                    await deleteLearningEntry(note.id);
+                    if (editingLearningId === note.id) {
+                      setEditingLearningId(null);
+                      setLearningNote("");
+                    }
+                    await loadData();
+                  } catch (err) {
+                    notify("Couldn't delete", err?.message || "Please check your connection and try again.");
                   }
-                  loadData();
                 }}
                 hitSlop={10}
               >
@@ -3426,12 +2575,16 @@ function HealthScreen() {
   async function handleDayPress(day) {
     if (!day) return;
     const dateStr = toISODate(new Date(year, month, day));
-    if (markedDays.has(dateStr)) {
-      await clearPeriodRun(dateStr);
-    } else {
-      await markPeriodFromStart(dateStr);
+    try {
+      if (markedDays.has(dateStr)) {
+        await clearPeriodRun(dateStr);
+      } else {
+        await markPeriodFromStart(dateStr);
+      }
+      await loadData();
+    } catch (err) {
+      notify("Couldn't save period day", err?.message || "Please check your connection and try again.");
     }
-    loadData();
   }
 
   const cycles = computeCycles(allDates);
@@ -3932,8 +3085,12 @@ function EntryCard({ entry, onDeleted, onEdit, interactive = true, showDate = fa
   async function handleDelete() {
     const confirmed = await askConfirm("Delete this entry?", `${entry.title} — ₹${Number(entry.amount || 0).toFixed(0)}`);
     if (!confirmed) return;
-    await deleteExpense(entry.id);
-    onDeleted();
+    try {
+      await deleteExpense(entry.id);
+      onDeleted();
+    } catch (err) {
+      notify("Couldn't delete entry", err?.message || "Please check your connection and try again.");
+    }
   }
 
   const cardContent = (
@@ -3985,7 +3142,16 @@ function EntryCard({ entry, onDeleted, onEdit, interactive = true, showDate = fa
 
   if (!interactive) return cardContent;
   return (
-    <SwipeableRow onSwipeDelete={async () => { await deleteExpense(entry.id); onDeleted(); }}>
+    <SwipeableRow
+      onSwipeDelete={async () => {
+        try {
+          await deleteExpense(entry.id);
+          onDeleted();
+        } catch (err) {
+          notify("Couldn't delete entry", err?.message || "Please check your connection and try again.");
+        }
+      }}
+    >
       {cardContent}
     </SwipeableRow>
   );
@@ -4288,9 +3454,13 @@ function RitualReportCalendar({ ritual, monthDate, onToggleDay }) {
   async function handleDayPress(day) {
     if (!day) return;
     const dateStr = toISODate(new Date(year, month, day));
-    await toggleRitualLog(dateStr, ritual.id);
-    if (onToggleDay) onToggleDay();
-    loadData();
+    try {
+      await toggleRitualLog(dateStr, ritual.id);
+      if (onToggleDay) onToggleDay();
+      await loadData();
+    } catch (err) {
+      notify("Couldn't update ritual", err?.message || "Please check your connection and try again.");
+    }
   }
 
   return (
@@ -4503,12 +3673,16 @@ function ExpenseReportsScreen() {
   async function handleSettleAdd() {
     const amountNum = Number(settleAmount);
     if (!settlePerson.trim() || !amountNum) return;
-    await addSettlement({ direction: settleDirection, person: settlePerson.trim(), amount: amountNum });
-    setSettlePerson("");
-    setSettleAmount("");
-    setSettleFormOpen(false);
-    const updated = await listSettlements();
-    setSettleItems(updated);
+    try {
+      await addSettlement({ direction: settleDirection, person: settlePerson.trim(), amount: amountNum });
+      setSettlePerson("");
+      setSettleAmount("");
+      setSettleFormOpen(false);
+      const updated = await listSettlements();
+      setSettleItems(updated);
+    } catch (err) {
+      notify("Couldn't save settlement", err?.message || "Please check your connection and try again.");
+    }
   }
 
   async function refreshSettlements() {
@@ -4529,8 +3703,12 @@ function ExpenseReportsScreen() {
               <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
                 <Pressable
                   onPress={async () => {
-                    await toggleSettlement(item.id);
-                    refreshSettlements();
+                    try {
+                      await toggleSettlement(item.id);
+                      await refreshSettlements();
+                    } catch (err) {
+                      notify("Couldn't update settlement", err?.message || "Please check your connection and try again.");
+                    }
                   }}
                   style={[s.buyCheckbox, item.settled && s.buyCheckboxCompleted]}
                 >
@@ -4559,8 +3737,12 @@ function ExpenseReportsScreen() {
                 </Text>
                 <Pressable
                   onPress={async () => {
-                    await deleteSettlement(item.id);
-                    refreshSettlements();
+                    try {
+                      await deleteSettlement(item.id);
+                      await refreshSettlements();
+                    } catch (err) {
+                      notify("Couldn't delete settlement", err?.message || "Please check your connection and try again.");
+                    }
                   }}
                   hitSlop={8}
                 >
@@ -5324,13 +4506,21 @@ function BuyScreen() {
   useEffect(() => { loadData(); }, [loadData]);
 
   async function handleToggle(id) {
-    await toggleBuyItem(id);
-    loadData();
+    try {
+      await toggleBuyItem(id);
+      await loadData();
+    } catch (err) {
+      notify("Couldn't update item", err?.message || "Please check your connection and try again.");
+    }
   }
 
   async function handleDelete(id) {
-    await deleteBuyItem(id);
-    loadData();
+    try {
+      await deleteBuyItem(id);
+      await loadData();
+    } catch (err) {
+      notify("Couldn't delete item", err?.message || "Please check your connection and try again.");
+    }
   }
 
   function openNewItem() {
@@ -5344,9 +4534,15 @@ function BuyScreen() {
   }
 
   async function handleReorderPending(nextPending) {
+    const prev = items;
     const done = items.filter((item) => item.completed);
     setItems([...nextPending, ...done]);
-    await reorderBuyItems(nextPending);
+    try {
+      await reorderBuyItems(nextPending);
+    } catch (err) {
+      setItems(prev);
+      notify("Couldn't reorder items", err?.message || "Please check your connection and try again.");
+    }
   }
 
   const pendingItems = items.filter((item) => !item.completed);
@@ -5659,7 +4855,7 @@ function ProfileModal({ visible, onClose, authData, onUpdateUser, onSignOut, the
                 </View>
               </TouchableOpacity>
 
-              {/* Option 4: Sync */}
+              {/* Option 4: Google Sheets refresh */}
               <TouchableOpacity
                 onPress={onSync}
                 disabled={syncing}
@@ -5670,11 +4866,11 @@ function ProfileModal({ visible, onClose, authData, onUpdateUser, onSignOut, the
                   <Text style={{ fontSize: 20 }}>☁️</Text>
                 </View>
                 <View style={{ flex: 1 }}>
-                  <Text style={s.profileOptionTitle}>{syncing ? "Syncing…" : "Sync now"}</Text>
+                  <Text style={s.profileOptionTitle}>{syncing ? "Refreshing…" : "Refresh from Google Sheets"}</Text>
                   <Text style={s.profileOptionSub}>
                     {lastSyncAt
-                      ? `Last sync ${new Date(lastSyncAt).toLocaleString()}`
-                      : "Saved on this phone. Uploads to Google Sheets once a day."}
+                      ? `Live Google Sheets · Last refreshed ${new Date(lastSyncAt).toLocaleString()}`
+                      : "All saves go directly to your Gmail's Google Sheet."}
                   </Text>
                   {syncNote ? <Text style={[s.profileOptionSub, { marginTop: 2 }]}>{syncNote}</Text> : null}
                 </View>
@@ -5685,7 +4881,7 @@ function ProfileModal({ visible, onClose, authData, onUpdateUser, onSignOut, the
                 onPress={async () => {
                   const confirmed = await askConfirm(
                     "Sign Out",
-                    "Log out on this phone? This account's entries stay saved here, and the next account gets its own."
+                    "Log out on this phone? Your entries stay safely stored in your Gmail's Google Sheet."
                   );
                   if (!confirmed) return;
                   onClose();
@@ -5699,7 +4895,7 @@ function ProfileModal({ visible, onClose, authData, onUpdateUser, onSignOut, the
                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={[s.profileOptionTitle, { color: colors.negative }]}>Log Out</Text>
-                  <Text style={s.profileOptionSub}>Sign out on this phone. This account's entries stay here.</Text>
+                  <Text style={s.profileOptionSub}>Sign out on this phone. Your data stays in Google Sheets.</Text>
                 </View>
               </TouchableOpacity>
             </View>
@@ -6128,15 +5324,23 @@ function TasksScreen() {
   useEffect(() => { loadData(); }, [loadData]);
 
   async function handleToggle(task) {
-    await toggleTask(task.id);
-    loadData();
+    try {
+      await toggleTask(task.id);
+      await loadData();
+    } catch (err) {
+      notify("Couldn't update task", err?.message || "Please check your connection and try again.");
+    }
   }
 
   async function handleDelete(task) {
     const confirmed = await askConfirm("Delete Task?", `Remove "${task.title}"?`);
     if (!confirmed) return;
-    await deleteTask(task.id, task.google_event_id);
-    loadData();
+    try {
+      await deleteTask(task.id, task.google_event_id);
+      await loadData();
+    } catch (err) {
+      notify("Couldn't delete task", err?.message || "Please check your connection and try again.");
+    }
   }
 
   const today = todayISO();
@@ -6448,8 +5652,12 @@ function NotesScreen() {
               onLongPress={async () => {
                 const confirmed = await askConfirm("Delete note?", item.title);
                 if (!confirmed) return;
-                await deleteNote(item.id);
-                load();
+                try {
+                  await deleteNote(item.id);
+                  await load();
+                } catch (err) {
+                  notify("Couldn't delete note", err?.message || "Please check your connection and try again.");
+                }
               }}
               style={s.noteBannerCard}
             >
@@ -6750,6 +5958,7 @@ export default function App() {
   const [dataEpoch, setDataEpoch] = useState(0);
   const [dbError, setDbError] = useState(null);
   const [signingOut, setSigningOut] = useState(false);
+  const lastForegroundRefreshRef = useRef(0);
 
   const isExpoGo =
     Constants.appOwnership === AppOwnership?.Expo ||
@@ -6810,58 +6019,57 @@ export default function App() {
     setAuthError(null);
     try {
       const expiresAt = Date.now() + (Number(expiresIn) || 3600) * 1000;
+      activeToken = token;
+
+      let userInfo = null;
+      const userRes = await fetch("https://www.googleapis.com/userinfo/v2/me", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!userRes.ok) {
+        throw new Error("Could not verify your Google account. Please sign in again.");
+      }
+      userInfo = await userRes.json();
+      const verifiedEmail = normalizeEmail(userInfo?.email);
+      if (!verifiedEmail) {
+        throw new Error("Google did not return a Gmail address for this account. Please try again.");
+      }
+      userInfo = { ...userInfo, email: verifiedEmail };
+
       await saveAuthData({
         token,
+        user: userInfo,
         expiresAt,
         ...(refreshToken ? { refreshToken } : {}),
       });
-      activeToken = token;
 
-      let userInfo = { name: "User", email: "" };
-      try {
-        const userRes = await fetch("https://www.googleapis.com/userinfo/v2/me", {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (userRes.ok) userInfo = await userRes.json();
-      } catch (err) {
-        console.log("[Auth] Could not load Google profile:", err);
-      }
-
-      const existingLast = await AsyncStorage.getItem(STORAGE_KEYS.LAST_EMAIL);
-      if (!existingLast && userInfo.email) {
-        await AsyncStorage.setItem(STORAGE_KEYS.LAST_EMAIL, String(userInfo.email).trim().toLowerCase());
-      }
-      await prepareAccount(userInfo.email || "local");
-      let syncResult = null;
-      try {
-        syncResult = await syncIfNeeded({ email: userInfo.email });
-      } catch (err) {
-        console.log("[Auth] Sheets sync failed, continuing with this phone:", err);
-        syncResult = { ok: false, message: err?.message || "Sync failed. Entries stay on this phone." };
-      }
-      await seedDefaults();
-
+      const syncResult = await connectAndLoadAccount({ token, user: userInfo });
       const stored = await getStoredAuth();
       const resolvedGender = syncResult?.gender || stored.gender || null;
       const newAuth = {
-        token: stored.token || token,
+        token: activeToken || token,
         user: userInfo,
         gender: resolvedGender,
-        sheetId: stored.sheetId || null,
+        sheetId: syncResult?.sheetId || null,
         refreshToken: refreshToken || stored.refreshToken || null,
         expiresAt,
       };
 
       await saveAuthData(newAuth);
       setAuthData(newAuth);
-      setSyncNote(syncResult?.message || "");
-      setLastSyncAt(syncResult?.lastSyncAt || null);
-      if (syncResult?.direction === "download") setDataEpoch((n) => n + 1);
+      setSyncNote(syncResult?.message || "Synced live with Google Sheets.");
+      setLastSyncAt(syncResult?.lastSyncAt || Date.now());
+      lastForegroundRefreshRef.current = Date.now();
+      setDataEpoch((n) => n + 1);
       setDbError(null);
       setAuthStep(resolvedGender ? "main" : "gender");
     } catch (e) {
       console.log("[Auth] Error handling Google sign-in:", e);
-      setAuthError(e?.message || "Google sign-in could not be saved in this browser. Allow site data, then try again.");
+      googleSignInToken = null;
+      authDecisionLocked = false;
+      sheetsStore.clearSession();
+      setAuthError(
+        e?.message || "Could not connect to Google Sheets. Check your internet connection and try again."
+      );
       setAuthStep("login");
     } finally {
       setAuthLoading(false);
@@ -6894,31 +6102,28 @@ export default function App() {
           return;
         }
         if (stored.token || stored.user) {
-          const email = stored.user?.email || "local";
+          const isDemo = stored.token === "demo-token";
+          const email = normalizeEmail(stored.user?.email);
           try {
-            if (stored.user?.email) {
-              const existingLast = await AsyncStorage.getItem(STORAGE_KEYS.LAST_EMAIL);
-              if (!existingLast) {
-                await AsyncStorage.setItem(STORAGE_KEYS.LAST_EMAIL, String(stored.user.email).trim().toLowerCase());
-              }
-            }
-            await prepareAccount(email);
-            const syncResult = await syncIfNeeded({ email });
-            await seedDefaults();
-            if (syncResult?.gender && !stored.gender) stored.gender = syncResult.gender;
-            const fresh = await getStoredAuth();
-            stored.token = fresh.token || stored.token;
-            stored.sheetId = fresh.sheetId || stored.sheetId;
-            if (stored.token && stored.sheetId) setSheetsContext(stored.token, stored.sheetId);
+            const syncResult = await connectAndLoadAccount({
+              token: stored.token,
+              user: { ...(stored.user || {}), email },
+              isDemo,
+            });
+            if (syncResult?.gender) stored.gender = syncResult.gender;
+            if (syncResult?.sheetId) stored.sheetId = syncResult.sheetId;
+            if (activeToken) stored.token = activeToken;
             if (syncResult?.lastSyncAt) setLastSyncAt(syncResult.lastSyncAt);
-            else {
-              const stamp = Number((await AsyncStorage.getItem(syncStampKey(email))) || 0);
-              if (stamp) setLastSyncAt(stamp);
-            }
-            if (syncResult?.message && !syncResult.skipped) setSyncNote(syncResult.message);
+            if (syncResult?.message) setSyncNote(syncResult.message);
+            lastForegroundRefreshRef.current = Date.now();
+            setDbError(null);
+            setDataEpoch((n) => n + 1);
           } catch (err) {
-            console.warn("[AppInit] Database init error:", err);
-            setDbError(err?.message || "This browser couldn't open local storage.");
+            console.warn("[AppInit] Google Sheets connection error:", err);
+            setDbError(
+              err?.message || "Couldn't load your latest data from Google Sheets. Check your connection and tap Retry."
+            );
+            setSyncNote(err?.message || "Couldn't reach Google Sheets.");
           }
           setAuthData(stored);
           if (stored.gender) {
@@ -6942,27 +6147,28 @@ export default function App() {
   useEffect(() => {
     if (!ready || authStep !== "main") return;
     const email = authData?.user?.email;
-    const runDailySync = () => {
+    const runForegroundRefresh = () => {
       if (!email || authData?.token === "demo-token") return;
-      syncIfNeeded({ email })
-        .then(async (result) => {
+      if (Date.now() - lastForegroundRefreshRef.current < 2000) return;
+      lastForegroundRefreshRef.current = Date.now();
+      refreshFromGoogleSheets()
+        .then((result) => {
           if (!result || result.skipped) return;
           if (result.lastSyncAt) setLastSyncAt(result.lastSyncAt);
           if (result.message) setSyncNote(result.message);
-          if (result.direction === "download") {
-            await seedDefaults();
-            setDataEpoch((n) => n + 1);
-          }
+          setDbError(null);
+          setDataEpoch((n) => n + 1);
         })
-        .catch(() => {});
+        .catch((err) => {
+          setDbError(err?.message || "Couldn't refresh data from Google Sheets.");
+        });
     };
     checkTaskReminders();
-    runDailySync();
     const timer = setInterval(checkTaskReminders, 30000);
     const onVisible = () => {
       if (typeof document === "undefined" || document.visibilityState === "visible") {
         checkTaskReminders();
-        runDailySync();
+        runForegroundRefresh();
       }
     };
     if (Platform.OS === "web" && typeof document !== "undefined") {
@@ -6971,7 +6177,7 @@ export default function App() {
     const appStateSub = AppState.addEventListener("change", (next) => {
       if (next === "active") {
         checkTaskReminders();
-        runDailySync();
+        runForegroundRefresh();
       }
     });
     return () => {
@@ -6988,9 +6194,17 @@ export default function App() {
       ...(authData || {}),
       user: updatedUser,
     };
-    await saveAuthData(updated);
-    setAuthData(updated);
-    triggerTableSync("profile", 100);
+    try {
+      await sheetsStore.saveProfile({
+        email: updatedUser?.email || authData?.user?.email,
+        name: updatedUser?.name || "",
+        gender: authData?.gender || "",
+      });
+      await saveAuthData(updated);
+      setAuthData(updated);
+    } catch (err) {
+      notify("Couldn't save profile", err?.message || "Please check your connection and try again.");
+    }
   }
 
   async function handleSelectGender(chosenGender) {
@@ -6998,28 +6212,30 @@ export default function App() {
       ...(authData || {}),
       gender: chosenGender,
     };
-    await saveAuthData(updated);
-    setAuthData(updated);
-    triggerTableSync("profile", 100);
-    setAuthStep("main");
+    try {
+      await sheetsStore.saveProfile({
+        email: authData?.user?.email,
+        name: authData?.user?.name || "",
+        gender: chosenGender,
+      });
+      await saveAuthData(updated);
+      setAuthData(updated);
+      setAuthStep("main");
+    } catch (err) {
+      notify("Couldn't save preference", err?.message || "Please check your connection and try again.");
+    }
   }
 
   async function handleSignOut() {
     setSigningOut(true);
-    // Auto-sync before clearing credentials so data lands in Sheets
-    try {
-      const email = authData?.user?.email;
-      if (email && authData?.token && authData.token !== "demo-token") {
-        await syncIfNeeded({ force: true, email });
-      }
-    } catch (_) {}
     googleSignInToken = null;
     authDecisionLocked = false;
     await clearAuthData();
-    await closeActiveDb();
     setAuthData(null);
     setTab("home");
     setSyncNote("");
+    setLastSyncAt(null);
+    setDbError(null);
     setDataEpoch((n) => n + 1);
     setSigningOut(false);
     setAuthStep("login");
@@ -7028,27 +6244,30 @@ export default function App() {
   async function handleManualSync() {
     const email = authData?.user?.email;
     if (!email || authData?.token === "demo-token") {
-      setSyncNote("Sign in with Google to sync this phone.");
+      setSyncNote("Sign in with Google to use live Google Sheets storage.");
       return;
     }
     setSyncing(true);
     try {
-      const result = await syncIfNeeded({ force: true, email });
-      await seedDefaults();
-      setSyncNote(result?.message || "Sync finished.");
+      const result = sheetsStore.getSessionInfo().sheetId
+        ? await refreshFromGoogleSheets()
+        : await connectAndLoadAccount({ token: authData?.token, user: authData?.user });
+      lastForegroundRefreshRef.current = Date.now();
+      setSyncNote(result?.message || "Loaded latest data from Google Sheets.");
       if (result?.lastSyncAt) setLastSyncAt(result.lastSyncAt);
-      if (result?.direction === "download") setDataEpoch((n) => n + 1);
+      setDbError(null);
+      setDataEpoch((n) => n + 1);
       const fresh = await getStoredAuth();
-      if (fresh.sheetId || fresh.token) {
-        setAuthData((prev) => ({
-          ...(prev || {}),
-          token: fresh.token || prev?.token,
-          sheetId: fresh.sheetId || prev?.sheetId,
-          gender: result?.gender || prev?.gender,
-        }));
-      }
+      setAuthData((prev) => ({
+        ...(prev || {}),
+        token: activeToken || fresh.token || prev?.token,
+        sheetId: result?.sheetId || fresh.sheetId || prev?.sheetId,
+        gender: result?.gender || prev?.gender,
+      }));
     } catch (err) {
-      setSyncNote(err?.message || "Sync failed. Entries stay on this phone.");
+      const msg = err?.message || "Couldn't refresh data from Google Sheets.";
+      setSyncNote(msg);
+      setDbError(msg);
     } finally {
       setSyncing(false);
     }
@@ -7061,10 +6280,9 @@ export default function App() {
       id: "demo-user",
     };
     try {
-      await prepareAccount(demoUser.email);
-      await seedDefaults();
+      await connectAndLoadAccount({ token: "demo-token", user: demoUser, isDemo: true });
     } catch (err) {
-      setAuthError(err?.message || "Couldn't open storage for the demo.");
+      setAuthError(err?.message || "Couldn't start demo mode.");
       return;
     }
     const newAuth = {
@@ -7075,7 +6293,8 @@ export default function App() {
     };
     await saveAuthData(newAuth);
     setAuthData(newAuth);
-    setSyncNote("");
+    setSyncNote("Demo mode (in-memory only).");
+    setDbError(null);
     setAuthStep("gender");
   }
 
@@ -7085,7 +6304,7 @@ export default function App() {
     return (
       <GestureHandlerRootView style={{ flex: 1 }}>
         <StatusBar barStyle="light-content" backgroundColor="#0D0A12" />
-        <ZenitsuLoader statusMessage="Preparing your database..." />
+        <ZenitsuLoader statusMessage="Loading your data from Google Sheets..." />
       </GestureHandlerRootView>
     );
   }
@@ -7098,7 +6317,7 @@ export default function App() {
           <Text style={{ fontSize: 32 }}>👋</Text>
           <Text style={{ color: colors.text, fontSize: 18, fontWeight: "700" }}>Signing out...</Text>
           <Text style={{ color: colors.textMuted, fontSize: 13, textAlign: "center", paddingHorizontal: 32 }}>
-            Syncing your data to Google Sheets before leaving. Just a moment!
+            Your data stays safely stored in Google Sheets.
           </Text>
         </View>
       </GestureHandlerRootView>
@@ -7227,9 +6446,37 @@ export default function App() {
             >
               <StatusBar barStyle={statusBarStyle} backgroundColor={colors.bg} />
               {dbError ? (
-                <Text style={{ color: colors.negative, paddingHorizontal: layout.horizontalPadding, paddingTop: 8 }}>
-                  {dbError}
-                </Text>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    paddingHorizontal: layout.horizontalPadding,
+                    paddingTop: 8,
+                    paddingBottom: 6,
+                    backgroundColor: "rgba(239, 68, 68, 0.12)",
+                  }}
+                >
+                  <Text style={{ color: colors.negative, fontSize: 12, fontWeight: "600", flex: 1 }}>
+                    {dbError}
+                  </Text>
+                  <Pressable
+                    onPress={handleManualSync}
+                    disabled={syncing}
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 5,
+                      borderRadius: 8,
+                      backgroundColor: colors.negative,
+                      opacity: syncing ? 0.6 : 1,
+                    }}
+                  >
+                    <Text style={{ color: "#FFF", fontSize: 11, fontWeight: "800" }}>
+                      {syncing ? "Retrying…" : "Retry"}
+                    </Text>
+                  </Pressable>
+                </View>
               ) : null}
               <View style={{ flex: 1 }} key={dataEpoch}>
                 {activeTabKey === "home" && <HomeScreen />}
